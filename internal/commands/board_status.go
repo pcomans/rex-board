@@ -9,9 +9,10 @@ import (
 // states leave the conservative prior reservation untouched. Only a known
 // agent event can release the pending-resume prompt gate.
 func (w *watcher) boardAgentStatus(sid, bid string, r *records.Record, s rex.Status) {
-	if w.board == nil {
+	if w.board == nil || !w.board.routed(r) {
 		return
 	}
+	delete(w.uncertain, r.File)
 	needPrompt := r.Str("board_need_prompt") == "true"
 	if s.State == "idle" && needPrompt {
 		if r.Str("board_role") == "worker" || r.Str("board_claim_actor") != "" {
@@ -20,7 +21,7 @@ func (w *watcher) boardAgentStatus(sid, bid string, r *records.Record, s rex.Sta
 				return
 			}
 		}
-		if !w.rex.Send(sid, bid, wakePrompt(r.Str("board_thread"))+"\r") {
+		if !w.rex.Send(sid, bid, boardWakePrompt(r)+"\r") {
 			w.logf("%s: agent ready, but Board wakeup wasn't taken", r.Str("name"))
 			return
 		}
@@ -29,6 +30,7 @@ func (w *watcher) boardAgentStatus(sid, bid string, r *records.Record, s rex.Sta
 			r.SetString("board_running", "true")
 			r.SetString("board_reserved", "false")
 			r.SetString("board_pending_notice", "false")
+			r.SetNull("board_decision_notice")
 		}); err != nil {
 			w.logf("%s: %v", r.File, err)
 		}
@@ -60,6 +62,9 @@ func (w *watcher) processNextBoardTasks() {
 		return
 	}
 	for _, r := range w.workspaces() {
+		if !w.board.routed(r) {
+			continue
+		}
 		if r.Str("board_pending_notice") == "true" && r.Str("status") != "archived" && r.Str("status") != "deleted" {
 			if err := w.notifyBoardConversation(r.Str("board_thread")); err != nil {
 				w.logf("Board pending notice %s: %v", r.Str("name"), err)

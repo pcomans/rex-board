@@ -81,6 +81,9 @@ func (a *App) Archive(args []string) Status {
 	}
 
 	if isDir(dir) {
+		if r.Str("board_thread") != "" && dirUse(dir) != "idle" {
+			return refuse("a process may still be using '%s'; checkout retained", wsName)
+		}
 		work := git.Saved(a.git, dir, r.Str("base"))
 		if why := archiveRefusal(wsName, work); why != "" {
 			return refuse("%s", why)
@@ -115,7 +118,7 @@ func (a *App) Archive(args []string) Status {
 		if err := recordBranch(r); err != nil {
 			return refuse("can't note the branch, so nothing was removed: %v", err)
 		}
-		if !git.RemoveWorktreeShown(repo, dir) {
+		if !git.Shown(repo, "worktree", "remove", dir) {
 			return refuse("git worktree remove failed")
 		}
 	}
@@ -250,6 +253,10 @@ func (a *App) pickArchived() (*records.Record, Status) {
 // Restore is `rex-board restore [NAME]`: recreate an archived workspace and
 // resume its agent.
 func (a *App) Restore(args []string) Status {
+	return a.restore(args, "")
+}
+
+func (a *App) restore(args []string, freshPrompt string) Status {
 	var r *records.Record
 	var st Status
 	if len(args) > 0 && args[0] != "" {
@@ -286,7 +293,16 @@ func (a *App) Restore(args []string) Status {
 	if name == "" {
 		name = "Claude Code"
 	}
-	cmd := a.managedCommand(agents.Words(a.agent(name).ResumeCommand("")))
+	agent := a.agent(name)
+	command := agents.Words(agent.ResumeCommand(""))
+	if freshPrompt != "" {
+		command = agents.Words(agent.Start)
+		if len(command) == 0 {
+			return refuse("no start command for %s", name)
+		}
+		command = append(command, freshPrompt)
+	}
+	cmd := a.managedCommand(command)
 	sid, wid, ok := a.openWorkspace(repo, r.Or("display", "name"), dir, cmd)
 	if !ok {
 		return refuse("couldn't open a Rex tab")

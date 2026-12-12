@@ -11,7 +11,7 @@ Board is authoritative. Local records contain only thread/task bindings, Rex IDs
 - **Conversation-first intake:** a person can ask a question without queuing coding work. Later replies return to the same Lead session.
 - **Board-native work:** claims use specific task IDs and short leases; `needs` controls dependencies. Workers post progress and explicitly `complete`, `fail`, or `block`.
 - **Questions:** a worker blocks with `needs_input`. Its Lead answers in the worker thread and unblocks it when it owns/manages that task.
-- **Owner decisions:** Lead creates a separate decision task and blocks it `awaiting_approval`; the answer becomes the recorded task result.
+- **Owner decisions** use a separate task blocked with `awaiting_approval`. A reply on its configured decision channel wakes the responsible Lead to verify the owner's answer and record it as the result.
 - **Verification:** when dependencies finish, Lead resumes for an integration check. Completed children alone are not proof of a correct integrated result.
 - **Task affinity:** a task keeps its worktree and preferred agent conversation. If that conversation cannot resume, a fresh one starts in the same worktree and reads the entire Board thread.
 - **Bounded execution:** `max_active_agents` limits simultaneous turns across Lead and all workers, not the number of saved conversations or worktrees.
@@ -89,7 +89,9 @@ To remove only Rex integration while keeping Board config, worktrees and branche
 }
 ```
 
-The URL identifies the Board. Scope is included when required by Vercel's noninteractive authentication. Channel paths are exact: no `#` prefix, trailing slash, subtree wildcard, or unlisted production channel. Use a private synthetic channel for development.
+Use an absolute HTTP or HTTPS Board URL and supply the scope when Vercel's noninteractive authentication requires it. List exact channel paths without a `#` prefix, trailing slash or wildcards. Use a private synthetic channel for development.
+
+Leads, workers and reviewers share `default_agent`. An existing task's `agent` label can override that choice for the task. Run `rex config reload` after changing the connection. The watcher stops listening to removed channels. Removing the Board configuration and reloading stops all Board listeners.
 
 Task labels:
 
@@ -127,11 +129,13 @@ Worker failure leaves the checkout available for in-place reopen. Parent depende
 
 There is one kernel-locked watcher/dispatcher per machine. Durable worktrees are unlimited; active execution is bounded. An idle conversation without a claim releases its slot. An agent holding a claim keeps its slot between turns. Starting or restoring always requires capacity. Replayed Board events are idempotent through task/thread bindings.
 
+After reconnecting, the dispatcher pauses new claims if it cannot verify which managed panes are occupied. Lease renewal must confirm the same Board actor. If the reply is ambiguous, the dispatcher checks ownership on Board again.
+
 ### Archive versus delete
 
-A completed worker uses safe archival: uncommitted work becomes a WIP commit, the worktree is removed, its tab closes and its branch remains. Existing git-state/process refusals are honored.
+A completed worker keeps its branch. Archival saves uncommitted work in a WIP commit and removes the checkout only when Git and process checks allow it. If the checkout is busy or its use cannot be verified, it stays in place.
 
-Deletion is separate and destructive. Use **Board: Delete Current Worktree**, or request it with `cleanup=delete`. A minimized, nonfocused Rex dialog shows uncommitted/unpushed work and warns that ignored files are also removed. After checking the branch, worktree path, processes, and any current Board deletion request, the local user types `delete`; only then is the checkout removed. Branches and Board history remain. Cancellation alone never triggers deletion.
+Deletion is separate and destructive. Use **Board: Delete Current Worktree**, or request it with `cleanup=delete`. A minimized, nonfocused Rex dialog shows uncommitted and unpushed work and warns that ignored files are also removed. Type `delete` to confirm locally. Rex-board rechecks the branch, worktree path, processes and any current Board deletion request. It also compares HEAD, staged changes and file contents before and after confirmation, including untracked and ignored files. This can take time on large checkouts. Changes during confirmation cancel deletion. Branches and Board history remain.
 
 ## Commands
 
@@ -146,6 +150,8 @@ rex-board version
 `status` reads local configuration and records only.
 
 ## Development and verification
+
+The [acceptance plan](TEST_PLAN.md) maps each requirement to a check and its expected outcome. See [test results](TEST_RESULTS.md) for evidence and remaining gaps.
 
 ```sh
 ./build.sh

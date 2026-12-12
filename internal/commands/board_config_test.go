@@ -2,6 +2,7 @@ package commands
 
 import (
 	"bufio"
+	"os"
 	"strings"
 	"testing"
 
@@ -36,5 +37,34 @@ func TestSetupIsExplicitAndDoesNotTouchBoard(t *testing.T) {
 	}
 	if loaded.board == nil || loaded.board.config.URL != cfg.URL {
 		t.Fatalf("watcher Board config = %+v", loaded.board)
+	}
+}
+
+func TestReloadStopsRemovedBoardAndReplacesRoutes(t *testing.T) {
+	a := testApp(t, &standIn{})
+	t.Setenv("REX_BOARD_CONFIG", a.home+"/board.json")
+	path := a.boardConfigPath()
+	for _, channel := range []string{"before", "after", ""} {
+		if channel == "" {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := os.WriteFile(path, []byte(`{"url":"https://example.invalid/boards/b","channels":[{"channel":"`+channel+`","role":"lead"}]}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		previous := a.board
+		if err := a.loadBoard(path); err != nil {
+			t.Fatal(err)
+		}
+		if previous != nil && previous.ctx.Err() == nil {
+			t.Fatal("retired transport still active")
+		}
+		if channel == "" {
+			if a.board != nil {
+				t.Fatal("removed Board remained enabled")
+			}
+		} else if a.board == nil || a.board.config.Routes[0].Channel != channel {
+			t.Fatal("missing replacement route")
+		}
 	}
 }

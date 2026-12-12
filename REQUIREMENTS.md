@@ -53,7 +53,7 @@ Configuration must support:
 - configured agent CLIs and their real start/resume commands;
 - a fixed maximum simultaneous active agent/turn budget;
 - bounded claim lease and renewal durations;
-- configurable default Lead and worker agents.
+- one shared default agent for Leads, workers and reviewers, with optional per-task agent overrides.
 
 There must be no implicit permission to watch or write arbitrary Board channels:
 

@@ -87,6 +87,9 @@ func holdsBoardSlot(r *records.Record) bool {
 func (w *watcher) turnSlotsUsed() int {
 	n := 0
 	for _, r := range w.workspaces() {
+		if w.uncertain[r.File] && r.Str("status") == "active" {
+			return w.board.config.MaxActive
+		}
 		if holdsBoardSlot(r) {
 			n++
 		}
@@ -157,7 +160,7 @@ func (w *watcher) openLead(r *records.Record, resume bool) error {
 		return nil
 	}
 	r = current
-	if !resume && w.turnSlotsUsed() >= w.board.config.MaxActive {
+	if !resume && !holdsBoardSlot(r) && w.turnSlotsUsed() >= w.board.config.MaxActive {
 		return nil // pending until another turn ends
 	}
 	if err := os.MkdirAll(r.Str("path"), 0o755); err != nil {
@@ -186,6 +189,9 @@ func (w *watcher) openLead(r *records.Record, resume bool) error {
 	w.agentEnv = old
 	if !opened {
 		return fmt.Errorf("couldn't open Lead tab")
+	}
+	if resume {
+		w.snapshotSoon()
 	}
 	return records.Update(r.File, func(r *records.Record) {
 		r.SetString("status", "active")
@@ -278,6 +284,7 @@ func (w *watcher) startOrResumeWorker(t board.TaskView) error {
 		r.SetString("repo", repo)
 		r.SetString("path", w.ws+"/"+w.repoKey(repo)+"/"+name)
 		r.SetString("agent", agent)
+		r.SetString("board_channel", t.Message.Channel)
 		r.SetString("board_thread", t.ID())
 		r.SetString("board_task_id", t.ID())
 		r.SetString("board_role", "worker")
@@ -404,15 +411,24 @@ func (w *watcher) processLeadTask(t board.TaskView) error {
 }
 
 func (w *watcher) processDecisionTask(t board.TaskView) error {
-	if parent := t.Label("parent"); parent != "" {
-		return w.notifyBoardConversation(parent)
+	if t.Task.State != "blocked" {
+		return nil
 	}
-	return nil
+	parent := w.bindingByThread(t.Label("parent"))
+	if parent == nil || parent.Str("board_role") != "lead" || terminalTaskState(parent.Str("board_task_state")) {
+		return nil
+	}
+	if err := records.Update(parent.File, func(r *records.Record) {
+		r.SetString("board_decision_notice", t.ID())
+	}); err != nil {
+		return err
+	}
+	return w.notifyBoardConversation(parent.Str("board_thread"))
 }
 
 func (w *watcher) notifyBoardConversation(id string) error {
 	r := w.bindingByThread(id)
-	if r == nil || terminalTaskState(r.Str("board_task_state")) {
+	if r == nil || !w.board.routed(r) || terminalTaskState(r.Str("board_task_state")) {
 		return nil
 	}
 	if err := records.Update(r.File, func(r *records.Record) { r.SetString("board_pending_notice", "true") }); err != nil {
@@ -459,24 +475,24 @@ func (w *watcher) notifyHeldBinding(r *records.Record, held bool) error {
 	if len(blocks) == 0 {
 		return fmt.Errorf("managed tab has no agent pane")
 	}
-	process, ok := w.rex.PaneProcess(r.Str("session_id"), blocks[0])
-	if !ok || process.Foreground == nil {
-		return fmt.Errorf("can't read managed agent process")
+	name, known := w.foregroundAgent(r.Str("session_id"), blocks)
+	if !known || (name != "" && name != r.Str("agent")) {
+		return fmt.Errorf("cannot verify managed agent process")
 	}
-	name, _, ok := readProcessesForBoard(w, process.Foreground.PID)
-	if !ok || name != r.Str("agent") {
+	if name == "" {
 		return w.restartManagedBinding(r)
 	}
 	if err := w.reserveTurn(r); err != nil {
 		return err
 	}
-	if !w.rex.Send(r.Str("session_id"), blocks[0], wakePrompt(r.Str("board_thread"))+"\r") {
+	if !w.rex.Send(r.Str("session_id"), blocks[0], boardWakePrompt(r)+"\r") {
 		return records.Update(r.File, func(r *records.Record) { r.SetString("board_reserved", "false") })
 	}
 	return records.Update(r.File, func(r *records.Record) {
 		r.SetString("board_running", "true")
 		r.SetString("board_reserved", "false")
 		r.SetString("board_pending_notice", "false")
+		r.SetNull("board_decision_notice")
 	})
 }
 
@@ -491,6 +507,12 @@ func (w *watcher) resumeManagedBinding(r *records.Record) error {
 }
 
 func (w *watcher) restartManagedBinding(r *records.Record) error {
+	// A verified exit before the resume prompt was delivered means the
+	// preferred conversation failed to start. Do not loop on the same ID.
+	fresh := r.Str("board_need_prompt") == "true" && r.Str("status") == "active"
+	if fresh && r.Str("board_role") == "worker" && !w.boundCheckout(r) {
+		return fmt.Errorf("cannot verify the retained worker checkout")
+	}
 	if r.Str("status") == "active" {
 		if !w.closeWorkspace(r.Str("session_id"), r.Str("window_id")) {
 			return fmt.Errorf("can't close managed tab before resume")
@@ -504,7 +526,7 @@ func (w *watcher) restartManagedBinding(r *records.Record) error {
 		}
 	}
 	if r.Str("board_role") == "lead" {
-		return w.openLead(r, true)
+		return w.openLead(r, !fresh)
 	}
 	if !holdsBoardSlot(r) && w.turnSlotsUsed() >= w.board.config.MaxActive {
 		return nil
@@ -512,13 +534,23 @@ func (w *watcher) restartManagedBinding(r *records.Record) error {
 	old := w.agentEnv
 	w.setAgentEnvironment(r)
 	defer w.restoreAgentEnvironment(old)
-	if st := w.Restore([]string{id(r)}); st.Failed() {
+	var prompt string
+	if fresh {
+		prompt = workerPrompt(r.Str("board_task_id"))
+	}
+	if st := w.restore([]string{id(r)}, prompt); st.Failed() {
 		return fmt.Errorf("resume worker: %s", st.Msg)
 	}
+	if !fresh {
+		w.snapshotSoon()
+	}
 	return records.Update(r.File, func(r *records.Record) {
-		r.SetString("board_reserved", "true")
-		r.SetString("board_need_prompt", "true")
-		r.SetString("board_running", "false")
+		r.SetString("board_reserved", fmt.Sprint(!fresh))
+		r.SetString("board_need_prompt", fmt.Sprint(!fresh))
+		r.SetString("board_running", fmt.Sprint(fresh))
+		if fresh {
+			r.SetString("board_pending_notice", "false")
+		}
 	})
 }
 
@@ -591,20 +623,61 @@ func rexWindowBlocks(view rex.View, id string) []string {
 	return win.Blocks()
 }
 
-func readProcessesForBoard(w *watcher, pid int) (string, []string, bool) {
-	procs, ok := readProcesses()
-	if !ok {
-		return "", nil, false
+// A known foreground process with no agent is different from a missing
+// PID or an unreadable process table. Only the former permits recovery.
+func (w *watcher) foregroundAgent(sid string, blocks []string) (string, bool) {
+	if len(blocks) == 0 {
+		return "", false
 	}
-	return procs.agentIn(w.loadAgents(), pid)
+	p, ok := w.rex.PaneProcess(sid, blocks[0])
+	if !ok || p.Foreground == nil {
+		return "", false
+	}
+	pid := p.Foreground.PID
+	procs, ok := readProcesses()
+	if !ok || len(procs.args[pid]) == 0 {
+		return "", false
+	}
+	name, _, _ := procs.agentIn(w.loadAgents(), pid)
+	return name, true
+}
+
+// A failed CLI resume may return to the shell without any status event.
+// Recheck once with the normal post-layout snapshot, never on a polling loop.
+func (w *watcher) checkResumes() {
+	if w.board == nil {
+		return
+	}
+	for _, r := range w.activeCached() {
+		if r.Str("board_need_prompt") != "true" || !w.board.routed(r) {
+			continue
+		}
+		view, ok := w.rex.SessionView(r.Str("session_id"))
+		if !ok {
+			continue
+		}
+		name, known := w.foregroundAgent(r.Str("session_id"), rexWindowBlocks(view, r.Str("window_id")))
+		if !known || name != "" {
+			continue
+		}
+		if r.Str("board_role") == "worker" || r.Str("board_claim_actor") != "" {
+			task, err := w.board.client.Task(w.board.ctx, r.Str("board_task_id"))
+			if err != nil || task.Task.State != "claimed" || task.Task.Claim == nil || task.Task.Claim.Actor == "" || task.Task.Claim.Actor != r.Str("board_claim_actor") {
+				continue
+			}
+		}
+		if err := w.restartManagedBinding(r); err != nil {
+			w.logf("Board resume %s: %v", r.Str("name"), err)
+		}
+	}
 }
 
 func (w *watcher) renewBoardClaims() {
 	for _, r := range w.workspaces() {
-		if r.Str("board_claim_actor") == "" || r.Str("board_task_state") != "claimed" || r.Str("status") != "active" {
+		if r.Str("board_claim_actor") == "" || r.Str("board_task_state") != "claimed" || r.Str("status") != "active" || !w.board.routed(r) {
 			continue
 		}
-		if err := w.board.client.Renew(w.board.ctx, r.Str("board_task_id"), r.Str("board_profile"), time.Duration(w.board.config.LeaseSeconds)*time.Second); err != nil {
+		if err := w.board.client.Renew(w.board.ctx, r.Str("board_task_id"), r.Str("board_profile"), r.Str("board_claim_actor"), time.Duration(w.board.config.LeaseSeconds)*time.Second); err != nil {
 			t, readErr := w.board.client.Task(w.board.ctx, r.Str("board_task_id"))
 			if readErr != nil {
 				w.logf("Board renew %s failed (%v); lease unreadable (%v), retrying", r.Str("name"), err, readErr)

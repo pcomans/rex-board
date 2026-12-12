@@ -146,17 +146,25 @@ func (c *Client) Tasks(ctx context.Context, channel string) ([]TaskView, error) 
 	}
 }
 
-// Task rereads one thread's current state after an event.
-func (c *Client) Task(ctx context.Context, id string) (TaskView, error) {
+// Thread reads a root, including ordinary discussions with no task state.
+func (c *Client) Thread(ctx context.Context, id string) (TaskView, error) {
 	out, err := c.output(ctx, "read", id, "--json")
 	if err != nil {
 		return TaskView{}, err
 	}
 	var t TaskView
-	if err := json.Unmarshal(out, &t); err != nil || t.ID() != id || t.Task.State == "" {
-		return TaskView{}, fmt.Errorf("parse Board task %s", id)
+	if err := json.Unmarshal(out, &t); err != nil || t.ID() != id {
+		return TaskView{}, fmt.Errorf("parse Board thread %s", id)
 	}
 	return t, nil
+}
+
+func (c *Client) Task(ctx context.Context, id string) (TaskView, error) {
+	t, err := c.Thread(ctx, id)
+	if err == nil && t.Task.State == "" {
+		return TaskView{}, fmt.Errorf("parse Board task %s", id)
+	}
+	return t, err
 }
 
 // Claim claims a particular task under profile and returns its actual lease.
@@ -165,9 +173,15 @@ func (c *Client) Claim(ctx context.Context, id, profile string, lease time.Durat
 }
 
 // Renew extends an existing claim under the same Board profile.
-func (c *Client) Renew(ctx context.Context, id, profile string, lease time.Duration) error {
-	_, err := c.taskWrite(ctx, "renew", id, profile, fmt.Sprintf("%ds", int(lease/time.Second)))
-	return err
+func (c *Client) Renew(ctx context.Context, id, profile, actor string, lease time.Duration) error {
+	t, err := c.taskWrite(ctx, "renew", id, profile, fmt.Sprintf("%ds", int(lease/time.Second)))
+	if err != nil {
+		return err
+	}
+	if actor == "" || t.Task.State != "claimed" || t.Task.Claim == nil || t.Task.Claim.Actor != actor {
+		return fmt.Errorf("Board renewal did not confirm the owner of task %s", id)
+	}
+	return nil
 }
 
 func (c *Client) Release(ctx context.Context, id, profile string) error {

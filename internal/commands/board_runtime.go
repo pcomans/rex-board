@@ -59,6 +59,13 @@ func (b *boardRuntime) cursorFile(channel string) string {
 	return filepath.Join("board", hex.EncodeToString(h[:8])+".cursor")
 }
 
+// Older worker bindings acquire their channel on the next task snapshot.
+func (b *boardRuntime) routed(r *records.Record) bool {
+	channel := r.Str("board_channel")
+	_, ok := b.config.RouteFor(channel)
+	return channel == "" || ok
+}
+
 func (b *boardRuntime) checkpoint(a *App, channel, cursor string) error {
 	if cursor == "" {
 		return nil
@@ -79,12 +86,11 @@ func (b *boardRuntime) SnapshotCursor(a *App, channel string) string {
 // don't create more Board tails.
 func (b *boardRuntime) Start(a *App) <-chan boardInput {
 	b.mu.Lock()
-	if b.started {
-		b.mu.Unlock()
+	defer b.mu.Unlock()
+	if b.started || b.ctx.Err() != nil {
 		return b.input
 	}
 	b.started = true
-	b.mu.Unlock()
 	for _, route := range b.config.Routes {
 		b.wg.Add(1)
 		go func(channel string) {
@@ -317,8 +323,21 @@ func (w *watcher) processBoardMessage(channel string, e board.Event) error {
 		return w.processBoardTask(t)
 	}
 	if route.Role != "lead" || e.Payload.Re != "" {
-		if r := w.bindingByThread(id); r != nil && r.Str("board_profile") == e.Payload.By.Profile {
+		r := w.bindingByThread(id)
+		if r != nil && r.Str("board_profile") == e.Payload.By.Profile {
 			return nil
+		}
+		// Decisions have no local workspace. Their replies carry the root
+		// ID, but the responsible parent is a label on the root itself.
+		if r == nil && e.Payload.Re != "" && route.Role == "decision" {
+			t, err := w.board.client.Thread(w.board.ctx, id)
+			if err != nil {
+				return err
+			}
+			if t.Message.Channel != channel || t.Message.Deleted || t.Task.State != "blocked" || w.board.config.Role(t) != "decision" {
+				return nil
+			}
+			return w.processDecisionTask(t)
 		}
 		return w.notifyBoardConversation(id)
 	}
@@ -367,6 +386,7 @@ func (w *watcher) syncBoardBinding(t board.TaskView) error {
 		return nil
 	}
 	if err := records.Update(r.File, func(r *records.Record) {
+		r.SetString("board_channel", t.Message.Channel)
 		r.SetString("board_task_id", t.ID())
 		r.SetString("board_task_state", t.Task.State)
 		r.SetString("board_cleanup", t.Label("cleanup"))

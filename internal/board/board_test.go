@@ -36,15 +36,19 @@ func TestLoadConfigDisabledAndDefaults(t *testing.T) {
 
 func TestConfigRefusesBroadOrUnsafeInput(t *testing.T) {
 	for name, edit := range map[string]func(*Config){
-		"missing URL": func(c *Config) { c.URL = "" },
-		"no channels": func(c *Config) { c.Routes = nil },
-		"prefix":      func(c *Config) { c.Routes[0].Channel = "work/" },
-		"hash prefix": func(c *Config) { c.Routes[0].Channel = "#work" },
-		"duplicate":   func(c *Config) { c.Routes = append(c.Routes, c.Routes[0]) },
-		"bad role":    func(c *Config) { c.Routes[0].Role = "everybody" },
-		"no capacity": func(c *Config) { c.MaxActive = 0 },
-		"long lease":  func(c *Config) { c.LeaseSeconds = 301 },
-		"bad renewal": func(c *Config) { c.RenewSeconds = 300 },
+		"missing URL":   func(c *Config) { c.URL = "" },
+		"malformed URL": func(c *Config) { c.URL = "not a URL" },
+		"missing host":  func(c *Config) { c.URL = "https:///board" },
+		"wildcard":      func(c *Config) { c.Routes[0].Channel = "work/*" },
+		"all":           func(c *Config) { c.Routes[0].Channel = "*" },
+		"no channels":   func(c *Config) { c.Routes = nil },
+		"prefix":        func(c *Config) { c.Routes[0].Channel = "work/" },
+		"hash prefix":   func(c *Config) { c.Routes[0].Channel = "#work" },
+		"duplicate":     func(c *Config) { c.Routes = append(c.Routes, c.Routes[0]) },
+		"bad role":      func(c *Config) { c.Routes[0].Role = "everybody" },
+		"no capacity":   func(c *Config) { c.MaxActive = 0 },
+		"long lease":    func(c *Config) { c.LeaseSeconds = 301 },
+		"bad renewal":   func(c *Config) { c.RenewSeconds = 300 },
 	} {
 		c := validConfig()
 		edit(&c)
@@ -134,7 +138,7 @@ func TestClientTaskCalls(t *testing.T) {
 	if claimed.Task.Claim.Actor != "new-owned-claim" || claimed.Task.Claim.Until != "later" {
 		t.Fatalf("claim normalization lost owned claim: %+v", claimed.Task.Claim)
 	}
-	if err := c.Renew(context.Background(), "msg_opaque", "worker", 5*time.Minute); err != nil {
+	if err := c.Renew(context.Background(), "msg_opaque", "worker", claimed.Task.Claim.Actor, 5*time.Minute); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Release(context.Background(), "msg_opaque", "worker"); err != nil {
@@ -202,5 +206,21 @@ func TestOlderThreadsKeepFirstCursor(t *testing.T) {
 	roots, cursor, err := c.Threads(context.Background(), "talk")
 	if err != nil || len(roots) != 2 || roots[1].ID != "old" || cursor != "initial" {
 		t.Fatalf("roots=%v cursor=%s err=%v", roots, cursor, err)
+	}
+}
+
+func TestRenewRequiresExactActor(t *testing.T) {
+	c := NewClient(validConfig())
+	for _, actor := range []string{"", "other+worker", "owner+other", "owner+worker"} {
+		c.Run = func(_ context.Context, args ...string) ([]byte, error) {
+			var task TaskView
+			task.Message.ID = "msg_opaque"
+			task.Task = Task{State: "claimed", Claim: &Claim{Actor: actor, Until: "later"}}
+			return json.Marshal(map[string]TaskView{"task": task})
+		}
+		err := c.Renew(context.Background(), "msg_opaque", "worker", "owner+worker", 5*time.Minute)
+		if (err == nil) != (actor == "owner+worker") {
+			t.Errorf("renewal for %q: %v", actor, err)
+		}
 	}
 }

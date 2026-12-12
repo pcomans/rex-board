@@ -2,6 +2,7 @@ package commands
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -492,5 +493,130 @@ func TestReviewWithMissingDependencyIsNeverClaimed(t *testing.T) {
 	}
 	if r := w.bindingByThread(review.ID()); r != nil {
 		t.Fatal("missing needs allowed a review binding")
+	}
+}
+
+func TestDecisionReplyWakesOnlyResponsibleLead(t *testing.T) {
+	w, parent := testBoardWatcher(t, &standIn{}, 1)
+	defer w.board.Stop()
+	w.board.config.Routes = append(w.board.config.Routes, board.Route{Channel: "decisions", Role: "decision"})
+	parent.SetString("board_role", "lead")
+	parent.SetString("board_task_id", "")
+	parent.SetString("board_claim_actor", "")
+	parent.SetString("board_task_state", "")
+	if err := parent.Write(); err != nil {
+		t.Fatal(err)
+	}
+	var choice board.TaskView
+	choice.Message.ID = "msg_choice"
+	choice.Message.Labels = map[string]string{"parent": parent.Str("board_thread")}
+	choice.Task.State = "blocked"
+	w.board.client.Run = func(_ context.Context, args ...string) ([]byte, error) {
+		if strings.Join(args, " ") != "read msg_choice --json" {
+			t.Fatalf("unexpected call %v", args)
+		}
+		return json.Marshal(choice)
+	}
+	e := board.Event{Type: "message.posted", Message: &board.Message{Channel: "decisions", ID: "msg_reply"}}
+	e.Payload.Re = choice.ID()
+	for _, channel := range []string{"unrelated", "decisions"} {
+		choice.Message.Channel = channel
+		if err := w.processBoardMessage("decisions", e); err != nil {
+			t.Fatal(err)
+		}
+		r := w.bindingByThread(parent.Str("board_thread"))
+		if got := r.Str("board_pending_notice") == "true"; got != (channel == "decisions") {
+			t.Fatalf("pending=%v for %s", got, channel)
+		}
+	}
+	r := w.bindingByThread(parent.Str("board_thread"))
+	if !strings.Contains(boardWakePrompt(r), "read msg_choice --json") || len(w.workspaces()) != 1 {
+		t.Fatal("missing decision context or duplicate workspace")
+	}
+}
+
+func TestResyncPreservesUnverifiedCapacity(t *testing.T) {
+	s := &standIn{answers: map[string]string{
+		view("s9"): `{"revision":1,"session_id":"s9","windows":[{"window_id":"w9","layers":[{"kind":"tiled","blocks":[{"block_id":"b9"}]}]}]}`,
+	}}
+	w, r := testBoardWatcher(t, s, 2)
+	defer w.board.Stop()
+	r.SetString("board_role", "lead")
+	r.SetString("board_task_id", "")
+	r.SetString("board_task_state", "")
+	r.SetString("board_claim_actor", "")
+	if err := r.Write(); err != nil {
+		t.Fatal(err)
+	}
+	w.resync()
+	if s.called("block call -s s9 -b b9 process") != 1 || w.turnSlotsUsed() < w.board.config.MaxActive {
+		t.Fatal("unreadable process released capacity")
+	}
+	if current, _ := records.Read(r.File); current.Str("board_running") != "true" {
+		t.Fatal("lost existing turn")
+	}
+}
+
+func TestSharedBoardAgent(t *testing.T) {
+	w, _ := testBoardWatcher(t, &standIn{}, 1)
+	defer w.board.Stop()
+	w.board.config.DefaultAgent = "fx"
+	for _, role := range []string{"lead", "worker"} {
+		var task board.TaskView
+		task.Message.Labels = map[string]string{"role": role}
+		if got, err := w.boardAgent(task); err != nil || got != "fx" {
+			t.Fatalf("%s default = %q, %v", role, got, err)
+		}
+		task.Message.Labels["agent"] = "Claude Code"
+		if got, err := w.boardAgent(task); err != nil || got != "Claude Code" {
+			t.Fatalf("%s override = %q, %v", role, got, err)
+		}
+	}
+}
+
+func TestFailedResumeStartsFreshInRetainedCheckout(t *testing.T) {
+	s := &standIn{answers: map[string]string{
+		ls:                       `{"sessions":[{"session_id":"s9","label":"work"}]}`,
+		"window ls -s s9 --json": `{"revision":1,"session_id":"s9","windows":[{"window_id":"w9","layers":[]},{"window_id":"other","layers":[]}]}`,
+		"window close -s s9 w9":  "",
+	}}
+	w, r := testBoardWatcher(t, s, 1)
+	defer w.board.Stop()
+	r.SetString("agent", "fx")
+	r.SetString("board_need_prompt", "true")
+	r.SetString("board_reserved", "true")
+	r.SetString("board_running", "false")
+	if err := r.Write(); err != nil {
+		t.Fatal(err)
+	}
+	dir := r.Str("path")
+	if out, err := exec.Command("git", "-C", r.Str("repo"), "worktree", "add", "-q", "-b", r.Str("branch"), dir, "origin/main").CombinedOutput(); err != nil {
+		t.Fatalf("create worktree: %v\n%s", err, out)
+	}
+	file := filepath.Join(dir, "uncommitted")
+	if err := os.WriteFile(file, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var launch string
+	run := w.rex.Run
+	w.rex.Run = func(background bool, args ...string) ([]byte, bool) {
+		if args[0] == "new" {
+			launch = strings.Join(args, " ")
+			return []byte(`{"session_id":"s-open","initial_windows":[{"window_id":"w-open"}]}`), true
+		}
+		return run(background, args...)
+	}
+	if err := w.restartManagedBinding(r); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(launch, "Read the whole task") || strings.Contains(launch, "session resume") {
+		t.Fatalf("expected a fresh start with thread context, got %q", launch)
+	}
+	current, ok := records.Read(r.File)
+	if !ok || current.Str("path") != dir || current.Str("board_claim_actor") != "claim-before-test" || current.Str("board_need_prompt") != "false" || current.Str("board_running") != "true" {
+		t.Fatal("failed to recover the active binding and claim")
+	}
+	if data, err := os.ReadFile(file); err != nil || string(data) != "keep" {
+		t.Fatalf("lost worktree edits: %q, %v", data, err)
 	}
 }

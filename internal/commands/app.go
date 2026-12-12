@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -85,7 +86,8 @@ type App struct {
 	jumped   bool         // a new tab was handed to the waiting palette action
 	critical atomic.Bool  // New is making a workspace, and handles signals itself
 	board    *boardRuntime
-	agentEnv []string // Board context for a newly opened managed agent
+	boardMu  sync.Mutex // serialize transport replacement and signal shutdown
+	agentEnv []string   // Board context for a newly opened managed agent
 }
 
 // Load reads the settings from the environment and makes the state folder.
@@ -121,17 +123,26 @@ func Load(background bool) (*App, error) {
 		in:  bufio.NewReader(os.Stdin),
 	}
 	if background {
-		path := env("REX_BOARD_CONFIG", env("XDG_CONFIG_HOME", home+"/.config")+"/rex-board/board.json")
-		cfg, ok, err := board.LoadConfig(path)
-		if err != nil {
+		if err := a.loadBoard(a.boardConfigPath()); err != nil {
 			return nil, err
-		}
-		if ok {
-			a.board = newBoardRuntime(cfg)
-			a.board.client.Vercel = env("REX_BOARD_VERCEL_CLI", "vercel")
 		}
 	}
 	return a, os.MkdirAll(a.state, 0o755)
+}
+
+func (a *App) loadBoard(path string) error {
+	cfg, enabled, err := board.LoadConfig(path)
+	a.boardMu.Lock()
+	defer a.boardMu.Unlock()
+	if a.board != nil {
+		a.board.Stop()
+		a.board = nil
+	}
+	if err == nil && enabled {
+		a.board = newBoardRuntime(cfg)
+		a.board.client.Vercel = env("REX_BOARD_VERCEL_CLI", "vercel")
+	}
+	return err
 }
 
 // env is an environment variable, or def if it's unset or empty.
