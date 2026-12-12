@@ -4,16 +4,26 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/pcomans/rex-board/internal/epoch"
 	"github.com/pcomans/rex-board/internal/records"
 )
 
+// env interprets leading options and assignments itself. Without a program
+// it would print the inherited environment in the managed terminal.
+func validManagedCommand(command []string) bool {
+	return len(command) > 0 && command[0] != "" && !strings.HasPrefix(command[0], "-") && !strings.Contains(command[0], "=")
+}
+
 // Rex starts the wrapper first. Only the wrapper for this particular launch
 // can pass the barrier, and only after the tab IDs and turn are published.
 // A delayed Rex response cannot authorize a new attempt with the same name.
 func (a *App) openManagedWindow(r *records.Record, repo, label, name, dir string, command []string) (string, string, bool) {
+	if !validManagedCommand(command) {
+		return "", "", false
+	}
 	token := rand.Text()
 	started := false
 	err := records.Update(r.File, func(cur *records.Record) {

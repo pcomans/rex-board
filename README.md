@@ -93,7 +93,7 @@ Use an absolute HTTP or HTTPS Board URL and supply the scope when Vercel's nonin
 
 Leads, workers and reviewers share `default_agent`. A worker task's `agent` label can override that choice for the task. Run `rex config reload` after changing the connection. The watcher stops listening to removed channels. Removing the Board configuration or loading an invalid one stops all Board listeners. Setting `background = false` in `settings.lua` and reloading stops the watcher and subagent monitor.
 
-Each Board URL and team scope has its own cursors, Lead control folders and task bindings. The watcher looks up a thread directly by its Board identity and root ID. Keep binding files under their original names. When upgrading from an older version, rex-board preserves records without a Board identity. If a thread already has such a record, the watcher logs its path and skips the thread to avoid opening a duplicate or assigning the checkout to the wrong Board.
+Each Board URL and team scope has its own cursors, Lead control folders and task bindings. The watcher looks up a thread directly by its Board identity and root ID. Keep binding files under their original names. The watcher ignores renamed copies when scanning for work. If it cannot read a binding, it holds the affected event for replay and pauses new claims until it can verify capacity again. When upgrading from an older version, rex-board preserves records without a Board identity. If a thread already has such a record, the watcher logs its path and skips the thread to avoid opening a duplicate or assigning the checkout to the wrong Board.
 
 Task labels:
 
@@ -133,7 +133,7 @@ The [execution and recovery map](BOARD_EXECUTION.md) describes how events, retri
 
 There is one kernel-locked watcher/dispatcher per machine. Durable worktrees are unlimited; active execution is bounded. An idle conversation without a claim releases its slot. An agent holding a claim keeps its slot between turns. Queued replies to that agent do not need another free slot. Starting or restoring always requires capacity. Before starting a queued Lead, the dispatcher rereads the thread and skips tasks claimed elsewhere. Replayed Board events are idempotent through task/thread bindings.
 
-A managed agent waits until the watcher saves its Rex tab IDs. If Rex never confirms a prompt send, the watcher holds the slot and waits for new working or done activity in that pane. An idle pane alone cannot confirm delivery. If the slot stays occupied, inspect the tab and Board thread. Once it is safe to close the tab, close it and post a new reply if work is still needed.
+If the configured agent command is missing, the watcher refuses to open a managed tab. A managed agent waits until the watcher saves its Rex tab IDs. If Rex never confirms a prompt send, the watcher holds the slot and waits for new working or done activity in that pane. An idle pane alone cannot confirm delivery. If the slot stays occupied, inspect the tab and Board thread. Once it is safe to close the tab, close it and post a new reply if work is still needed.
 
 Only the watcher recovers interrupted launches. Running `rex-board refresh` updates labels and leaves launches alone. The watcher checks the time of each Rex status against the start of the turn and the last status it accepted for that pane. A delayed completion from an earlier turn cannot free the current slot.
 

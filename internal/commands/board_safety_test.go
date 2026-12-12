@@ -140,7 +140,7 @@ func TestReplacedConnectionDoesNotAdoptBindings(t *testing.T) {
 			cfg.Scope = "other"
 		}
 		w.board = newBoardRuntime(cfg)
-		if w.board.SnapshotCursor(w.App, "work") != "" || w.bindingByThread(r.Str("board_thread")) != nil {
+		if w.board.SnapshotCursor(w.App, "work") != "" || w.testBinding(t, r.Str("board_thread")) != nil {
 			t.Fatal("connection reused", field)
 		}
 		w.board.Stop()
@@ -315,7 +315,7 @@ func TestLegacyBindingCannotBeSilentlyReassigned(t *testing.T) {
 	if err := old.Write(); err != nil {
 		t.Fatal(err)
 	}
-	if w.bindingByThread("existing") != nil {
+	if w.testBinding(t, "existing") != nil {
 		t.Fatal("adopted an unscoped record")
 	}
 	if _, err := w.newBinding("existing"); err == nil {
@@ -556,7 +556,7 @@ func TestQueuedLeadRechecksPromotion(t *testing.T) {
 	if err := w.processBoardTask(task); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.notifyReply("parent", ""); err != nil {
+	if err := w.notifyReply(w.testBinding(t, "parent"), ""); err != nil {
 		t.Fatal(err)
 	}
 	w.processNextBoardTasks()

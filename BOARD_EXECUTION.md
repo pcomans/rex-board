@@ -4,7 +4,7 @@ Board owns task state. Rex reports tabs and processes. A local binding records w
 
 ## Invariants
 
-1. A root ID belongs to one Board connection and one exact configured channel. Routing labels select new work. A role edit cannot transfer a running conversation or suppress cancellation.
+1. A root ID belongs to one Board connection and one exact configured channel. Directory scans and direct lookups use the same filename derived from Board identity and root ID. An unreadable binding fails the event and leaves its cursor unchanged. Routing labels select new work. A role edit cannot transfer a running conversation or suppress cancellation.
 2. Read the current root before starting or waking a Lead. An ordinary conversation can become a task between two reads. A ready integration requires a claim even when the watcher has never seen the parent.
 3. Workers require a live claim for every launch and delivery. Match the full actor, epoch and unexpired lease. A claim seen only in a Board listing confers no local authority.
 4. A claimed agent occupies one slot even while idle. A discussion occupies one while running or awaiting a resume prompt. A rejected tab retains capacity until closure is confirmed. Unknown occupancy pauses new dispatch.
@@ -47,7 +47,7 @@ A verified checkout is recorded before opening Rex. A retry checks its repositor
 
 | Boundary | Recovery |
 | --- | --- |
-| Before opening Rex | Save a unique launch ticket. Build the command with the Board settings for this binding. Rex starts a wrapper that waits up to 30 seconds for publication. |
+| Before opening Rex | Verify that the command names an agent program before adding environment settings or saving a launch ticket. Build the command with the Board settings for this binding. Rex starts a wrapper that waits up to 30 seconds for publication. |
 | Lost Rex response or interrupted publication | Cancel the unpublished ticket on failure or restart. A delayed wrapper exits without starting an agent. Retry from current Board state. |
 | Tab published | New and restored tabs save their IDs and turn state together under the record lock. The wrapper consumes its ticket once under the record lock after checking the tab IDs and any required lease. If the wrapper exits before starting the agent, reconcile the published tab through Rex. |
 | Before sending a wake | Record the pane, timestamp and last queued reply ID, reserve capacity and consume the queued notices together. A replay of that reply does not cause another send. |

@@ -106,7 +106,7 @@ func TestLeadPromotionOrder(t *testing.T) {
 				w.rex = &rex.Rex{Run: func(_ bool, args ...string) ([]byte, bool) {
 					if args[0] == "new" {
 						launches++
-						if claims != 1 || !leaseActive(w.bindingByThread(root.ID)) {
+						if claims != 1 || !leaseActive(w.testBinding(t, root.ID)) {
 							t.Fatal("Lead opened before confirmed claim")
 						}
 						return []byte(`{"session_id":"s1","initial_windows":[{"window_id":"w1"}]}`), true
@@ -168,7 +168,7 @@ func TestInterruptedClaimRecovery(t *testing.T) {
 				task.Task.Claim = &board.Claim{Actor: "another"}
 			}
 			w.handleBoard(boardInput{channel: "work", snapshot: &task})
-			if (calls == 1) != (state == "ready") || w.turnSlotsUsed() != 0 || hasLocalClaim(w.bindingByThread(task.ID())) {
+			if (calls == 1) != (state == "ready") || w.turnSlotsUsed() != 0 || hasLocalClaim(w.testBinding(t, task.ID())) {
 				t.Fatal("stranded slot or adopted a claim")
 			}
 		})
@@ -201,7 +201,7 @@ func TestLeadDisappearsAndReplyRacesPromotion(t *testing.T) {
 		reads++
 		return []byte(`{"id":"msg_running","channel":"work","task":{"state":"claimed","epoch":2,"claim":{"actor":"another","until":"2099-01-01T00:00:00Z"}}}`), nil
 	}
-	if err := w.notifyReply(r.Str("board_thread"), ""); err != nil {
+	if err := w.notifyReply(w.testBinding(t, r.Str("board_thread")), ""); err != nil {
 		t.Fatal(err)
 	}
 	if reads != 1 || s.called("new") != 0 || s.called("send") != 0 {
@@ -312,7 +312,7 @@ func TestResumeReadRetryAndFreshStart(t *testing.T) {
 	if err := w.restartManagedBinding(r); err == nil {
 		t.Fatal("expected first Rex launch to fail")
 	}
-	cur := w.bindingByThread(r.Str("board_thread"))
+	cur := w.testBinding(t, r.Str("board_thread"))
 	if cur.Str("status") != "closed" || cur.Str("board_need_prompt") == "true" || cur.Str("board_fresh") != "true" {
 		t.Fatal("closed record still waits for a pane")
 	}
@@ -386,7 +386,7 @@ func TestWorkerNoticeAfterReconnect(t *testing.T) {
 	w.handleBoard(boardInput{channel: "work", retryID: id})
 	// Rex cannot confirm the pane. The retry must reach delivery and
 	// preserve the notice through this second failure.
-	if s.called(view("s9")) <= before || !w.board.retries[id] || w.bindingByThread(id).Str("board_pending_notice") != "true" {
+	if s.called(view("s9")) <= before || !w.board.retries[id] || w.testBinding(t, id).Str("board_pending_notice") != "true" {
 		t.Fatal("lost worker notice after reconnect")
 	}
 }

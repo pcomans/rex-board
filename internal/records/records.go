@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -29,12 +30,18 @@ func New(file string) *Record { return &Record{File: file, vals: map[string]json
 
 // Read loads a record. ok is false if the file is missing or isn't a JSON object.
 func Read(file string) (*Record, bool) {
+	r, err := Load(file)
+	return r, err == nil
+}
+
+// Load preserves the cause when a caller must distinguish absence from a
+// failed read before acknowledging external work.
+func Load(file string) (*Record, error) {
 	b, err := os.ReadFile(file)
 	if err != nil {
-		return nil, false
+		return nil, err
 	}
-	r, err := Parse(file, b)
-	return r, err == nil
+	return Parse(file, b)
 }
 
 // Parse reads a record from its JSON text.
@@ -59,6 +66,12 @@ func Parse(file string, b []byte) (*Record, error) {
 			return nil, err
 		}
 		r.put(t.(string), v) // a key in an object is always a string
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, err
+	} // closing brace
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("unexpected data after workspace record")
 	}
 	return r, nil
 }
@@ -164,7 +177,16 @@ func WriteFile(file string, b []byte) error {
 
 // All lists every record file in the state folder, sorted by name.
 func All(stateDir string) []string {
-	ents, _ := os.ReadDir(stateDir)
+	files, _ := List(stateDir)
+	return files
+}
+
+// List reports directory errors to callers that need a complete inventory.
+func List(stateDir string) ([]string, error) {
+	ents, err := os.ReadDir(stateDir)
+	if err != nil {
+		return nil, err
+	}
 	var files []string
 	for _, e := range ents {
 		n := e.Name()
@@ -172,7 +194,7 @@ func All(stateDir string) []string {
 			files = append(files, filepath.Join(stateDir, n))
 		}
 	}
-	return files
+	return files, nil
 }
 
 // lockRecords takes the lock that changes to records are made under, so two

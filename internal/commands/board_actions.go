@@ -46,14 +46,14 @@ func (w *watcher) boardAgent(t board.TaskView) (string, error) {
 	list := w.loadAgents()
 	if name == "" {
 		for _, a := range list {
-			if a.Start != "" {
+			if validManagedCommand(agents.Words(a.Start)) {
 				name = a.Name
 				break
 			}
 		}
 	}
 	a, ok := agents.Find(list, name)
-	if !ok || a.Start == "" {
+	if !ok || !validManagedCommand(agents.Words(a.Start)) {
 		return "", fmt.Errorf("Board task %s has no runnable configured agent %q", t.ID(), name)
 	}
 	return name, nil
@@ -76,7 +76,9 @@ func (w *watcher) nextProfile(role string) string {
 }
 
 func (w *watcher) ensureLead(channel, threadID, taskID string) error {
-	if r := w.bindingByThread(threadID); r != nil {
+	if r, err := w.bindingByThread(threadID); err != nil {
+		return err
+	} else if r != nil {
 		if r.Str("status") == "pending" && r.Str("board_role") == "lead" {
 			return w.dispatchLead(r)
 		}
@@ -118,9 +120,9 @@ func (w *watcher) ensureLead(channel, threadID, taskID string) error {
 }
 
 func (w *watcher) openLead(r *records.Record, resume bool) error {
-	current, ok := records.Read(r.File)
-	if !ok {
-		return nil
+	current, err := records.Load(r.File)
+	if err != nil {
+		return err
 	}
 	if leaseOwner(r) != leaseOwner(current) || (current.Str("board_claim_actor") != "" && !leaseActive(current)) {
 		return fmt.Errorf("Lead claim changed before launch")
@@ -138,7 +140,7 @@ func (w *watcher) openLead(r *records.Record, resume bool) error {
 	if resume {
 		command = agents.Words(w.agent(name).ResumeCommand(""))
 	}
-	if len(command) == 0 {
+	if !validManagedCommand(command) {
 		return fmt.Errorf("Lead %s has no start/resume command", name)
 	}
 	if !resume {
@@ -165,9 +167,11 @@ func (w *watcher) openLead(r *records.Record, resume bool) error {
 }
 
 func (w *watcher) processWorkerTask(t board.TaskView) error {
-	r := w.bindingByThread(t.ID())
+	r, err := w.bindingByThread(t.ID())
+	if err != nil {
+		return err
+	}
 	cleanup := t.Label("cleanup") == "delete"
-	var err error
 	switch t.Task.State {
 	case "completed":
 		if r != nil {
@@ -222,7 +226,10 @@ func (w *watcher) processWorkerTask(t board.TaskView) error {
 }
 
 func (w *watcher) startOrResumeWorker(t board.TaskView) error {
-	r := w.bindingByThread(t.ID())
+	r, err := w.bindingByThread(t.ID())
+	if err != nil {
+		return err
+	}
 	// Explicit local deletion leaves a tombstone, not a broken checkout.
 	// Let the ready event checkpoint without recreating or claiming it.
 	if r != nil && r.Str("status") == "deleted" {
@@ -275,7 +282,10 @@ func (w *watcher) startOrResumeWorker(t board.TaskView) error {
 	if r.Str("status") == "pending" {
 		sourceID := t.Label("source_task")
 		if sourceID != "" {
-			source := w.bindingByThread(sourceID)
+			source, err := w.bindingByThread(sourceID)
+			if err != nil {
+				return err
+			}
 			// Ready can arrive before the source completion event. Never
 			// block that event's cursor. Archival dispatches ready tasks
 			// again after the final branch (including any WIP) is saved.
@@ -343,7 +353,10 @@ func integrationReady(t board.TaskView) bool {
 }
 
 func (w *watcher) processLeadTask(t board.TaskView) error {
-	r := w.bindingByThread(t.ID())
+	r, err := w.bindingByThread(t.ID())
+	if err != nil {
+		return err
+	}
 	if r == nil {
 		if t.Task.State == "claimed" || t.Task.State == "completed" || t.Task.State == "canceled" {
 			return nil // never adopt another actor's claim or recover into a terminal parent

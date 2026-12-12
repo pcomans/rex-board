@@ -102,6 +102,9 @@ The section numbers refer to REQUIREMENTS.md. **Local** includes focused tests a
 - T19–T24. Run a label refresh during tab creation. The watcher can still publish the original tab and the wrapper consumes the ticket once.
 - T22 and T24. Deliver stale, equal-time and reordered status reports across a restart. Earlier completion cannot release a newer turn, and earlier working activity cannot reopen a completed turn.
 - T23. Replay a blocked decision and a failed worker after the Lead consumes their notices. Neither queues another turn. A new answer or a newly blocked decision still queues one.
+- T07. Truncate a binding, deliver a reply, repair the binding and reconnect. The cursor stays put until the reply is recorded. A missing binding for an unrelated reply does not block the channel.
+- T19–T24. Copy a pending Lead record under another filename and free capacity. Only the original binding participates in recovery, launch and slot counting. An unreadable Board record pauses new claims.
+- T24. Remove the selected worker from the agent configuration before restore. No Rex command runs, no launch ticket is issued and the retained checkout stays intact.
 
 ## Reporting and release decision
 

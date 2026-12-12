@@ -206,8 +206,13 @@ func holdsBoardSlot(r *records.Record) bool {
 }
 
 func (w *watcher) turnSlotsUsed() int {
+	workspaces, err := w.scanWorkspaces()
+	if err != nil && w.board != nil {
+		w.logf("Board capacity unknown: %v", err)
+		return w.board.config.MaxActive
+	}
 	n := 0
-	for _, r := range w.workspaces() {
+	for _, r := range workspaces {
 		if w.uncertain[r.File] && r.Str("status") == "active" {
 			return w.board.config.MaxActive
 		}

@@ -116,3 +116,14 @@ func TestAll(t *testing.T) {
 		t.Errorf("All = %q", got)
 	}
 }
+
+func TestLoadDistinguishesMissingAndMalformedRecords(t *testing.T) {
+	if _, err := Load(filepath.Join(t.TempDir(), "absent")); !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	for _, text := range []string{"{", `{"name":"cut off"`, `{}{}`, `{} trailing`} {
+		if _, err := Load(write(t, text)); err == nil || os.IsNotExist(err) {
+			t.Fatalf("invalid %q: %v", text, err)
+		}
+	}
+}

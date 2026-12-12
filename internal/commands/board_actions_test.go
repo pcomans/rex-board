@@ -66,7 +66,7 @@ func TestActiveTurnLimitDoesNotClaimAnotherTask(t *testing.T) {
 	if err := w.processWorkerTask(task); err != nil {
 		t.Fatal(err)
 	}
-	r := w.bindingByThread("msg_next")
+	r := w.testBinding(t, "msg_next")
 	if r == nil {
 		t.Fatalf("no next binding; files=%v log=%s", records.All(w.state), logText(w.App))
 	}
@@ -134,7 +134,7 @@ func TestCleanupRequestOverridesTaskStateIcon(t *testing.T) {
 func TestClaimThenOpenKeepsIdentity(t *testing.T) {
 	s := &standIn{}
 	w, _ := testBoardWatcher(t, s, 1)
-	running := w.bindingByThread("msg_running")
+	running := w.testBinding(t, "msg_running")
 	running.SetString("board_running", "false")
 	running.SetString("board_claim_actor", "")
 	if err := running.Write(); err != nil {
@@ -161,7 +161,7 @@ func TestClaimThenOpenKeepsIdentity(t *testing.T) {
 	if err := w.processBoardTask(task); err != nil {
 		t.Fatal(err)
 	}
-	current := w.bindingByThread("msg_open")
+	current := w.testBinding(t, "msg_open")
 	if current == nil {
 		t.Fatal("missing worker binding")
 	}
@@ -238,7 +238,7 @@ func TestStaleTerminalChildDoesNotReviveAnUnknownParent(t *testing.T) {
 	if err := w.processBoardTask(task); err != nil {
 		t.Fatal(err)
 	}
-	if w.bindingByThread("msg_old_parent") != nil {
+	if w.testBinding(t, "msg_old_parent") != nil {
 		t.Fatal("stale child created a parent Lead without an existing binding")
 	}
 }
@@ -254,7 +254,7 @@ func TestLongWorkerTitleUsesBoundedOpaqueStateFilename(t *testing.T) {
 	if err := w.startOrResumeWorker(task); err != nil {
 		t.Fatal(err)
 	}
-	r := w.bindingByThread(task.ID())
+	r := w.testBinding(t, task.ID())
 	if r == nil || r.Str("board_task_state") != "" {
 		t.Fatalf("created binding = %+v", r)
 	}
@@ -429,7 +429,7 @@ func TestLeadControlSessionPerExactChannel(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	first, second, third := w.bindingByThread("first"), w.bindingByThread("second"), w.bindingByThread("third")
+	first, second, third := w.testBinding(t, "first"), w.testBinding(t, "second"), w.testBinding(t, "third")
 	if strings.Join(labels, ",") != "control / one/team,control / one-team" || first.Str("session_id") != second.Str("session_id") || first.Str("session_id") == third.Str("session_id") || first.Str("window_id") == second.Str("window_id") || first.Str("path") == second.Str("path") || first.Str("board_profile") == second.Str("board_profile") {
 		t.Fatalf("incorrect Lead grouping: %v, %v", labels, w.workspaces())
 	}
@@ -495,11 +495,11 @@ func TestReviewReadyBeforeSourceCompletion(t *testing.T) {
 		}
 	}
 	deliver("task.ready", "msg_review", "first")
-	if claims != 0 || w.bindingByThread("msg_review") != nil {
+	if claims != 0 || w.testBinding(t, "msg_review") != nil {
 		t.Fatal("review started before archive")
 	}
 	deliver("task.completed", "msg_running", "second")
-	r := w.bindingByThread("msg_review")
+	r := w.testBinding(t, "msg_review")
 	if claims != 1 || r == nil || r.Str("board_source_branch") != "running" || r.Str("branch") == "running" || git(r.Str("path"), "rev-parse", "HEAD") != want {
 		t.Fatalf("review did not receive the exact implementation: %v, %s", r, logText(w.App))
 	}
@@ -534,7 +534,7 @@ func TestReviewWithMissingDependencyIsNeverClaimed(t *testing.T) {
 	if err := w.processBoardTask(review); err != nil {
 		t.Fatal(err)
 	}
-	if r := w.bindingByThread(review.ID()); r != nil {
+	if r := w.testBinding(t, review.ID()); r != nil {
 		t.Fatal("missing needs allowed a review binding")
 	}
 }
@@ -567,12 +567,12 @@ func TestDecisionReplyWakesOnlyResponsibleLead(t *testing.T) {
 		if err := w.processBoardMessage("decisions", e); err != nil {
 			t.Fatal(err)
 		}
-		r := w.bindingByThread(parent.Str("board_thread"))
+		r := w.testBinding(t, parent.Str("board_thread"))
 		if got := r.Str("board_pending_notice") == "true"; got != (channel == "decisions") {
 			t.Fatalf("pending=%v for %s", got, channel)
 		}
 	}
-	r := w.bindingByThread(parent.Str("board_thread"))
+	r := w.testBinding(t, parent.Str("board_thread"))
 	if !strings.Contains(boardWakePrompt(r), "read msg_choice --json") || len(w.workspaces()) != 1 {
 		t.Fatal("missing decision context or duplicate workspace")
 	}
@@ -693,7 +693,10 @@ func TestOwnedNoticeAtCapacityAfterArchivedRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The archived workspace sorts before the idle claim holder.
-	prior := records.New(filepath.Join(w.state, "a--archived.json"))
+	prior := records.New(w.bindingFile("msg_prior"))
+	if prior.File >= worker.File {
+		t.Fatal("archived fixture must sort first")
+	}
 	prior.SetString("board_identity", worker.Str("board_identity"))
 	prior.SetString("board_channel", "work")
 	prior.SetString("board_thread", "msg_prior")
@@ -728,20 +731,29 @@ func TestThreadLookupUsesOnlyScopedBinding(t *testing.T) {
 	w, r := testBoardWatcher(t, &standIn{}, 1)
 	defer w.board.Stop()
 	id := r.Str("board_thread")
-	if got := w.bindingByThread(id); got == nil || got.File != r.File {
+	if got := w.testBinding(t, id); got == nil || got.File != r.File {
 		t.Fatal("missed current binding")
 	}
 	if err := os.Rename(r.File, filepath.Join(w.state, "other--copy.json")); err != nil {
 		t.Fatal(err)
 	}
-	if w.bindingByThread(id) != nil {
+	if w.testBinding(t, id) != nil {
 		t.Fatal("adopted an unrelated workspace")
 	}
 	r.SetString("board_thread", "different")
 	if err := r.Write(); err != nil {
 		t.Fatal(err)
 	}
-	if w.bindingByThread(id) != nil {
+	if got, err := w.bindingByThread(id); got != nil || err == nil {
 		t.Fatal("accepted mismatched root")
 	}
+}
+
+func (w *watcher) testBinding(t *testing.T, id string) *records.Record {
+	t.Helper()
+	r, err := w.bindingByThread(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
 }

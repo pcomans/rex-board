@@ -78,7 +78,10 @@ func (w *watcher) processDecisionTask(t board.TaskView) error {
 // transition per child on the parent even after the pending wake is consumed.
 // A later claim has its own epoch. Replies are independent of task changes.
 func (w *watcher) notifyParent(t board.TaskView, reply string, decision bool) error {
-	parent := w.bindingByThread(t.Label("parent"))
+	parent, err := w.bindingByThread(t.Label("parent"))
+	if err != nil {
+		return err
+	}
 	if parent == nil || parent.Str("board_role") != "lead" || terminalTaskState(parent.Str("board_task_state")) {
 		return nil
 	}
@@ -118,8 +121,7 @@ func (w *watcher) notifyParent(t board.TaskView, reply string, decision bool) er
 	return w.dispatchNotice(parent)
 }
 
-func (w *watcher) notifyReply(id, reply string) error {
-	r := w.bindingByThread(id)
+func (w *watcher) notifyReply(r *records.Record, reply string) error {
 	if r == nil || r.Str("status") == "deleted" || terminalTaskState(r.Str("board_task_state")) {
 		return nil
 	}
@@ -154,8 +156,12 @@ func (w *watcher) dispatchNotice(r *records.Record) error {
 		return err
 	}
 	if turn != ownedTurn {
-		if parent := w.bindingByThread(r.Str("board_parent")); r.Str("board_role") == "worker" && parent != nil && parent.Str("board_role") == "lead" {
-			if err := w.notifyReply(parent.Str("board_thread"), ""); err != nil {
+		parent, err := w.bindingByThread(r.Str("board_parent"))
+		if err != nil {
+			return err
+		}
+		if r.Str("board_role") == "worker" && parent != nil && parent.Str("board_role") == "lead" {
+			if err := w.notifyReply(parent, ""); err != nil {
 				return err
 			}
 			return records.Update(r.File, func(r *records.Record) { r.SetString("board_pending_notice", "false") })

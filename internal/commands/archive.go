@@ -287,6 +287,23 @@ func (a *App) restoreWorkspace(r *records.Record, freshPrompt string) Status {
 	if status != "archived" && status != "closed" {
 		return refuse("'%s' is open already", wsName)
 	}
+	// Agents keep sessions per folder, and the worktree is back at the same path.
+	name := r.Str("agent")
+	if name == "" && r.Str("board_role") != "worker" {
+		name = "Claude Code"
+	}
+	agent := a.agent(name)
+	command := agents.Words(agent.ResumeCommand(""))
+	if freshPrompt != "" {
+		command = agents.Words(agent.Start)
+		if len(command) == 0 {
+			return refuse("no start command for %s", name)
+		}
+		command = append(command, freshPrompt)
+	}
+	if r.Str("board_role") == "worker" && !validManagedCommand(command) {
+		return refuse("no usable agent command for %s", name)
+	}
 	if status == "closed" && isDir(dir) {
 		// its worktree is still there, unsaved work and all
 	} else {
@@ -303,20 +320,6 @@ func (a *App) restoreWorkspace(r *records.Record, freshPrompt string) Status {
 			return st
 		}
 		a.startSpare(repo)
-	}
-	// Agents keep sessions per folder, and the worktree is back at the same path.
-	name := r.Str("agent")
-	if name == "" {
-		name = "Claude Code"
-	}
-	agent := a.agent(name)
-	command := agents.Words(agent.ResumeCommand(""))
-	if freshPrompt != "" {
-		command = agents.Words(agent.Start)
-		if len(command) == 0 {
-			return refuse("no start command for %s", name)
-		}
-		command = append(command, freshPrompt)
 	}
 	if r.Str("board_role") == "worker" && (!a.boundCheckout(r) || a.verifyWorkerLaunch(r) != nil) {
 		return refuse("cannot verify the retained checkout or worker lease")

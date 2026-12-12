@@ -78,8 +78,19 @@ func (b *boardRuntime) Stop() {
 	b.wg.Wait()
 }
 
+func bindingPath(state, identity, id string) string {
+	return boardStateFile(state, identity+"\x00"+id)
+}
+
+// Directory scans also see backups and renamed records. Only the file
+// addressed by this Board and root can participate in execution.
+func canonicalBinding(r *records.Record) bool {
+	id, identity := r.Str("board_thread"), r.Str("board_identity")
+	return id != "" && identity != "" && r.File == bindingPath(filepath.Dir(r.File), identity, id)
+}
+
 func (w *watcher) bindingFile(id string) string {
-	return boardStateFile(w.state, w.board.identity+"\x00"+id)
+	return bindingPath(w.state, w.board.identity, id)
 }
 
 // Records from before Board scoping do not prove which URL or team they
@@ -105,7 +116,7 @@ func (b *boardRuntime) cursorFile(channel string) string {
 func (b *boardRuntime) routed(r *records.Record) bool {
 	channel := r.Str("board_channel")
 	_, ok := b.config.RouteFor(channel)
-	return ok && r.Str("board_identity") == b.identity
+	return ok && r.Str("board_identity") == b.identity && canonicalBinding(r)
 }
 
 func (b *boardRuntime) checkpoint(a *App, channel, cursor string) error {
@@ -292,7 +303,12 @@ func (w *watcher) handleBoard(in boardInput) {
 	}
 	if in.retryID != "" {
 		delete(rt.retries, in.retryID)
-		r := w.bindingByThread(in.retryID)
+		r, err := w.bindingByThread(in.retryID)
+		if err != nil {
+			w.logf("Board retry %s: %v", in.retryID, err)
+			rt.retryTask(in.channel, in.retryID)
+			return
+		}
 		if r != nil && rollbackPending(r) {
 			if err := w.retryRollback(r); err != nil {
 				w.logf("Board rollback: %v", err)
@@ -341,7 +357,9 @@ func (w *watcher) handleBoard(in boardInput) {
 		}
 		// A concurrent dispatch may have claimed the task while this
 		// snapshot waited in the input buffer. Never fence on that stale view.
-		if r := w.bindingByThread(t.ID()); r != nil && r.Str("board_claim_actor") != "" {
+		var r *records.Record
+		r, err = w.bindingByThread(t.ID())
+		if err == nil && r != nil && hasLocalClaim(r) {
 			t, err = rt.client.Task(rt.ctx, t.ID())
 		}
 		if err == nil && t.Message.Channel == in.channel {
@@ -398,7 +416,10 @@ func (w *watcher) processBoardMessage(channel string, e board.Event) error {
 		return w.processBoardTask(t)
 	}
 	if route.Role != "lead" || e.Payload.Re != "" {
-		r := w.bindingByThread(id)
+		r, err := w.bindingByThread(id)
+		if err != nil {
+			return err
+		}
 		if r != nil && e.Payload.By.Profile != "" && r.Str("board_profile") == e.Payload.By.Profile {
 			author := e.Payload.By.Actor
 			if author == "" {
@@ -428,7 +449,7 @@ func (w *watcher) processBoardMessage(channel string, e board.Event) error {
 			}
 			return w.notifyParent(t, e.Message.ID, true)
 		}
-		return w.notifyReply(id, e.Message.ID)
+		return w.notifyReply(r, e.Message.ID)
 	}
 	return w.ensureLead(channel, id, "")
 }
@@ -443,7 +464,10 @@ func (w *watcher) processBoardTask(t board.TaskView) error {
 	if t.Message.Deleted || board.Mark(t.Task.State) == "" {
 		return nil
 	}
-	r := w.bindingByThread(t.ID())
+	r, err := w.bindingByThread(t.ID())
+	if err != nil {
+		return err
+	}
 	if r != nil && rollbackPending(r) {
 		return fmt.Errorf("waiting for unpublished tab closure")
 	}
@@ -483,7 +507,10 @@ func (w *watcher) processBoardTask(t board.TaskView) error {
 }
 
 func (w *watcher) syncBoardBinding(t board.TaskView) error {
-	r := w.bindingByThread(t.ID())
+	r, err := w.bindingByThread(t.ID())
+	if err != nil {
+		return err
+	}
 	if r == nil {
 		return nil
 	}
@@ -510,13 +537,23 @@ func (w *watcher) syncBoardBinding(t board.TaskView) error {
 	return nil
 }
 
-func (w *watcher) bindingByThread(id string) *records.Record {
+func (w *watcher) bindingByThread(id string) (*records.Record, error) {
 	if id == "" || w.board == nil {
-		return nil
+		return nil, nil
 	}
-	r, ok := records.Read(w.bindingFile(id))
-	if !ok || !w.board.routed(r) || r.Str("board_thread") != id {
-		return nil
+	file := w.bindingFile(id)
+	r, err := records.Load(file)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
 	}
-	return r
+	if err != nil {
+		return nil, fmt.Errorf("read Board binding %s: %w", file, err)
+	}
+	if r.Str("board_identity") != w.board.identity || r.Str("board_thread") != id || r.Str("board_channel") == "" {
+		return nil, fmt.Errorf("invalid Board binding identity in %s", file)
+	}
+	if !w.board.routed(r) {
+		return nil, nil
+	}
+	return r, nil
 }

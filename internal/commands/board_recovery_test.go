@@ -3,6 +3,7 @@ package commands
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -47,7 +48,7 @@ func TestBoardLaunchBarrier(t *testing.T) {
 				}
 				return nil, false
 			}}
-			sid, wid, opened := w.openManagedWindow(r, r.Str("repo"), "repo", "task", r.Str("path"), nil)
+			sid, wid, opened := w.openManagedWindow(r, r.Str("repo"), "repo", "task", r.Str("path"), []string{"fx"})
 			if ticket == "" || opened != (boundary != "lost-response") {
 				t.Fatal("unexpected Rex result")
 			}
@@ -122,10 +123,10 @@ func TestBoardPromptRecovery(t *testing.T) {
 			w = w.App.newWatcher()
 			w.resync()
 			id := r.Str("board_thread")
-			if err := w.notifyReply(id, "reply-1"); err != nil {
+			if err := w.notifyReply(w.testBinding(t, id), "reply-1"); err != nil {
 				t.Fatal(err)
 			}
-			cur := w.bindingByThread(id)
+			cur := w.testBinding(t, id)
 			if cur.Str("board_pending_notice") == "true" || sends != 1 || !holdsBoardSlot(cur) {
 				t.Fatal("replayed same reply")
 			}
@@ -139,7 +140,7 @@ func TestBoardPromptRecovery(t *testing.T) {
 				t.Fatal("lost pending delivery")
 			}
 			if outcome != "closed" {
-				if err := w.notifyReply(id, "reply-2"); err != nil {
+				if err := w.notifyReply(w.testBinding(t, id), "reply-2"); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -147,7 +148,7 @@ func TestBoardPromptRecovery(t *testing.T) {
 				if err := w.tabClosed(cur); err != nil {
 					t.Fatal(err)
 				}
-				if next := w.bindingByThread(id); deliveryPending(next) || holdsBoardSlot(next) || (next.Str("board_need_resume") == "true") != (outcome == "closed-with-reply") {
+				if next := w.testBinding(t, id); deliveryPending(next) || holdsBoardSlot(next) || (next.Str("board_need_resume") == "true") != (outcome == "closed-with-reply") {
 					t.Fatal("closed pane still holds delivery")
 				}
 				return
@@ -162,7 +163,7 @@ func TestBoardPromptRecovery(t *testing.T) {
 			if !w.applyBoardStatus(cur, "b9", fresh) {
 				t.Fatal("missed matching pane activity")
 			}
-			next := w.bindingByThread(id)
+			next := w.testBinding(t, id)
 			if sends != 1 || deliveryPending(next) || next.Str("board_notice_id") != "reply-2" || next.Str("board_pending_notice") != "true" || holdsBoardSlot(next) != (outcome == "working") {
 				t.Fatal("lost a later notice or duplicated delivery")
 			}
@@ -270,5 +271,117 @@ exit 1
 	}
 	if _, err := b.readCursor(a, "talk"); err == nil {
 		t.Fatal("empty checkpoint treated as first use")
+	}
+}
+
+func TestMissingWorkerCommandRefusesRestore(t *testing.T) {
+	s := &standIn{}
+	w, r := testBoardWatcher(t, s, 1)
+	defer w.board.Stop()
+	r.SetString("agent", "Removed agent")
+	r.SetString("status", "closed")
+	r.SetString("board_running", "false")
+	if err := r.Write(); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", r.Str("repo"), "worktree", "add", "-q", "-b", r.Str("branch"), r.Str("path"), "origin/main").CombinedOutput(); err != nil {
+		t.Fatal(err, string(out))
+	}
+	if err := w.restartManagedBinding(r); err == nil {
+		t.Fatal("restored without an agent")
+	}
+	for _, command := range [][]string{nil, {""}, {"NAME=value"}, {"-i"}} {
+		if _, _, ok := w.openManagedWindow(r, r.Str("repo"), "repo", "task", r.Str("path"), command); ok {
+			t.Fatal("accepted missing program")
+		}
+	}
+	cur := w.testBinding(t, r.Str("board_thread"))
+	if cur.Has("board_launch") || cur.Str("status") != "closed" || len(s.calls) != 0 {
+		t.Fatalf("unexpected launch or Rex invocation: %v", s.calls)
+	}
+}
+
+func TestCopiedBindingCannotDispatch(t *testing.T) {
+	s := &standIn{}
+	w, r := testBoardWatcher(t, s, 2)
+	defer w.board.Stop()
+	w.board.config.Routes[0].Role = "lead"
+	clearLease(r)
+	r.SetString("board_role", "lead")
+	r.SetString("board_task_id", "")
+	r.SetString("board_task_state", "")
+	r.SetString("agent", "fx")
+	r.SetString("board_running", "true")
+	if err := r.Write(); err != nil {
+		t.Fatal(err)
+	}
+	copyPath := filepath.Join(w.state, "backup--copy.json")
+	r.File = copyPath
+	if err := r.Write(); err != nil {
+		t.Fatal(err)
+	}
+	if w.turnSlotsUsed() != 1 || w.board.routed(r) {
+		t.Fatal("counted a copied record as a binding")
+	}
+	r.SetString("board_running", "false")
+	r.SetString("status", "pending")
+	r.SetString("board_pending_notice", "true")
+	r.SetString("board_launch", "copied")
+	if err := r.Write(); err != nil {
+		t.Fatal(err)
+	}
+	w.board.client.Run = func(_ context.Context, args ...string) ([]byte, error) {
+		if args[0] != "tasks" {
+			t.Fatalf("dispatch from copy: %v", args)
+		}
+		return []byte(`{"tasks":[]}`), nil
+	}
+	w.processNextBoardTasks()
+	w.resync()
+	copy, ok := records.Read(copyPath)
+	if !ok || copy.Str("board_launch") != "copied" || w.board.retries[r.Str("board_thread")] || s.called("new") != 0 {
+		t.Fatal("recovery acted on a copy")
+	}
+}
+
+func TestUnreadableBindingKeepsReplyForReplay(t *testing.T) {
+	w, r := testBoardWatcher(t, &standIn{}, 1)
+	defer w.board.Stop()
+	clearLease(r)
+	r.SetString("board_role", "lead")
+	r.SetString("board_running", "true")
+	if err := w.board.checkpoint(w.App, "work", "before"); err != nil {
+		t.Fatal(err)
+	}
+	e := board.Event{Type: "message.posted", Cursor: "after", Message: &board.Message{ID: "reply", Channel: "work"}}
+	e.Payload.Re = r.Str("board_thread")
+	for _, broken := range []string{"{", `{"board_thread":"msg_running"}`, `{} trailing`} {
+		if err := os.WriteFile(r.File, []byte(broken), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if broken == "{" && w.turnSlotsUsed() != w.board.config.MaxActive {
+			t.Fatal("unreadable binding freed capacity")
+		}
+		ctx, cancel := context.WithCancel(w.board.ctx)
+		tail := &boardTail{cancel: cancel}
+		w.handleBoard(boardInput{channel: "work", event: e, tail: tail})
+		failed := ctx.Err() != nil
+		cancel()
+		if !failed || !tail.failed || w.board.SnapshotCursor(w.App, "work") != "before" {
+			t.Fatalf("lost reply on %s", broken)
+		}
+	}
+	if err := r.Write(); err != nil {
+		t.Fatal(err)
+	}
+	w.handleBoard(boardInput{channel: "work", event: e})
+	if cur := w.testBinding(t, e.Payload.Re); cur.Str("board_notice_id") != "reply" || w.board.SnapshotCursor(w.App, "work") != "after" {
+		t.Fatal("did not commit recovered reply")
+	}
+	e.Payload.Re = "no-local-binding"
+	e.Cursor = "next"
+	w.handleBoard(boardInput{channel: "work", event: e})
+	if w.board.SnapshotCursor(w.App, "work") != "next" {
+		t.Fatal("absent binding blocked an unrelated reply")
 	}
 }
