@@ -25,16 +25,30 @@ type boardRuntime struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 
-	mu          sync.Mutex
-	started     bool
-	tailCancels map[string]context.CancelFunc
-	failed      map[string]string
-	leases      map[string]*leaseGuard
-	retries     map[string]bool
-	wg          sync.WaitGroup
+	mu      sync.Mutex
+	started bool
+	leases  map[string]*leaseGuard
+	retries map[string]bool
+	wg      sync.WaitGroup
+}
+
+// The event loop owns failed. Discard buffered work from a failed tail,
+// including its snapshots. A replacement starts at the saved checkpoint.
+// Board cursors are opaque and need not repeat byte-for-byte on replay.
+type boardTail struct {
+	cancel context.CancelFunc
+	failed bool
+}
+
+func (t *boardTail) fail() {
+	if t != nil {
+		t.failed = true
+		t.cancel()
+	}
 }
 
 type boardInput struct {
+	tail            *boardTail
 	channel         string
 	event           board.Event
 	snapshot        *board.TaskView
@@ -52,7 +66,6 @@ func newBoardRuntime(config board.Config) *boardRuntime {
 	return &boardRuntime{
 		config: config, identity: boardIdentity(config), client: board.NewClient(config),
 		input: make(chan boardInput, 256), ctx: ctx, cancel: cancel,
-		tailCancels: map[string]context.CancelFunc{}, failed: map[string]string{},
 		leases: map[string]*leaseGuard{}, retries: map[string]bool{},
 	}
 }
@@ -61,11 +74,6 @@ func newBoardRuntime(config board.Config) *boardRuntime {
 // starts a Rex server or tears down unrelated tabs.
 func (b *boardRuntime) Stop() {
 	b.cancel()
-	b.mu.Lock()
-	for _, cancel := range b.tailCancels {
-		cancel()
-	}
-	b.mu.Unlock()
 	b.wg.Wait()
 }
 
@@ -177,9 +185,7 @@ func (b *boardRuntime) follow(a *App, channel string) {
 
 		a.logf("Board %s: following saved cursor", channel)
 		tailCtx, cancelTail := context.WithCancel(ctx)
-		b.mu.Lock()
-		b.tailCancels[channel] = cancelTail
-		b.mu.Unlock()
+		tail := &boardTail{cancel: cancelTail}
 		// Open replay before reconciling: events written while current tasks are
 		// listed are buffered. Listing after this cursor can duplicate a wakeup,
 		// but the task binding makes that harmless.
@@ -203,7 +209,7 @@ func (b *boardRuntime) follow(a *App, channel string) {
 				t := tasks[i]
 				a.logf("Board %s: transport task %s state=%q", channel, t.ID(), t.Task.State)
 				select {
-				case b.input <- boardInput{channel: channel, snapshot: &t}:
+				case b.input <- boardInput{tail: tail, channel: channel, snapshot: &t}:
 				case <-ctx.Done():
 					cancelTail()
 					return
@@ -221,7 +227,7 @@ func (b *boardRuntime) follow(a *App, channel string) {
 				e := board.Event{Type: "message.posted"}
 				e.Message = &message
 				select {
-				case b.input <- boardInput{channel: channel, event: e}:
+				case b.input <- boardInput{tail: tail, channel: channel, event: e}:
 				case <-ctx.Done():
 					cancelTail()
 					return
@@ -236,7 +242,7 @@ func (b *boardRuntime) follow(a *App, channel string) {
 					continue
 				}
 				select {
-				case b.input <- boardInput{channel: channel, event: e}:
+				case b.input <- boardInput{tail: tail, channel: channel, event: e}:
 				case <-ctx.Done():
 					cancelTail()
 					return
@@ -249,9 +255,6 @@ func (b *boardRuntime) follow(a *App, channel string) {
 			}
 		}
 		cancelTail()
-		b.mu.Lock()
-		delete(b.tailCancels, channel)
-		b.mu.Unlock()
 		// Disconnected paths continue from the durable checkpoint after a cheap
 		// backoff. A healthy tail never causes periodic task-list polling.
 		select {
@@ -260,32 +263,6 @@ func (b *boardRuntime) follow(a *App, channel string) {
 			return
 		}
 	}
-}
-
-func (b *boardRuntime) eventBlocked(channel, cursor string) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	failed := b.failed[channel]
-	return failed != "" && cursor != failed
-}
-
-func (b *boardRuntime) failEvent(channel, cursor string) {
-	b.mu.Lock()
-	if cursor != "" {
-		b.failed[channel] = cursor
-	}
-	if cancel := b.tailCancels[channel]; cancel != nil {
-		cancel()
-	}
-	b.mu.Unlock()
-}
-
-func (b *boardRuntime) clearFailure(channel, cursor string) {
-	b.mu.Lock()
-	if b.failed[channel] == cursor {
-		delete(b.failed, channel)
-	}
-	b.mu.Unlock()
 }
 
 // handleBoard is one event-loop effect. Its cursor is committed only after the
@@ -328,7 +305,7 @@ func (w *watcher) handleBoard(in boardInput) {
 		}
 		return
 	}
-	if in.snapshot == nil && in.event.Cursor != "" && rt != nil && rt.eventBlocked(in.channel, in.event.Cursor) {
+	if in.tail != nil && in.tail.failed {
 		return // no later event may pass a failed effect's cursor
 	}
 	if in.snapshot != nil {
@@ -367,16 +344,15 @@ func (w *watcher) handleBoard(in boardInput) {
 		}
 	}
 	if err != nil {
-		rt.failEvent(in.channel, in.event.Cursor)
+		in.tail.fail()
 		w.logf("Board event %s %s: %v; cursor not advanced; tail will replay", in.channel, in.event.Type, err)
 		return
 	}
 	if err := rt.checkpoint(w.App, in.channel, in.event.Cursor); err != nil {
-		rt.failEvent(in.channel, in.event.Cursor)
+		in.tail.fail()
 		w.logf("Board cursor %s: %v", in.channel, err)
 		return
 	}
-	rt.clearFailure(in.channel, in.event.Cursor)
 }
 
 func (w *watcher) processBoardMessage(channel string, e board.Event) error {
@@ -433,9 +409,9 @@ func (w *watcher) processBoardMessage(channel string, e board.Event) error {
 			if t.Message.Channel != channel || t.Message.Deleted || t.Task.State != "blocked" || w.board.config.Role(t) != "decision" {
 				return nil
 			}
-			return w.processDecisionTask(t)
+			return w.notifyDecision(t, e.Message.ID)
 		}
-		return w.notifyBoardConversation(id)
+		return w.notifyReply(id, e.Message.ID)
 	}
 	return w.ensureLead(channel, id, "")
 }

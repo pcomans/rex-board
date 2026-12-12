@@ -22,7 +22,7 @@ const (
 )
 
 func (b *boardRuntime) executionFor(r *records.Record, t board.TaskView) execution {
-	if !b.routed(r) || rollbackPending(r) || r.Str("status") == "deleted" ||
+	if !b.routed(r) || deliveryPending(r) || rollbackPending(r) || r.Str("status") == "deleted" ||
 		t.ID() != r.Str("board_thread") || t.Message.Channel != r.Str("board_channel") || t.Message.Deleted ||
 		b.config.Role(t) != r.Str("board_role") {
 		return noTurn
@@ -112,7 +112,7 @@ func (a *App) verifyWorkerLaunch(r *records.Record) error {
 // Root events, capacity changes, retries, decisions and replies converge
 // here. Only a pending binding can start without a notice or integration.
 func (w *watcher) dispatchLead(r *records.Record) error {
-	if rollbackPending(r) || r.Str("board_running") == "true" || r.Str("board_need_prompt") == "true" ||
+	if deliveryPending(r) || rollbackPending(r) || r.Str("board_running") == "true" || r.Str("board_need_prompt") == "true" ||
 		(!holdsBoardSlot(r) && w.turnSlotsUsed() >= w.board.config.MaxActive) {
 		return nil
 	}

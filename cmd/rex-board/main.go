@@ -45,6 +45,8 @@ func dispatch(args []string) commands.Status {
 		cmd, args = args[0], args[1:]
 	}
 	switch cmd {
+	case "board-launch":
+		return commands.BoardLaunch(args)
 	case "version", "--version":
 		fmt.Println(commands.Version())
 		return commands.Status{}

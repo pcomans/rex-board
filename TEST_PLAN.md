@@ -95,6 +95,9 @@ The section numbers refer to REQUIREMENTS.md. **Local** includes focused tests a
 - T32. Return a locally deleted task to ready. Its event advances the channel cursor without a claim or checkout, and the next event can run.
 - T19–T24 and T32. Delay dispatch, fail a claim, interrupt renewal and request cleanup. A failed claim triggers a fresh task read. Expiry closes only the owned tab, cleanup cannot bypass ownership checks and an old timer cannot close a renewed claim.
 - T22, T24 and T31. Switch branches, close the tab manually, send status from a different pane and leave an editor in the foreground. Preserve the checkout, refuse the wrong branch, ignore unrelated status and leave the editor open.
+- T19–T24. Refuse the first archive while a process still uses the folder. Discard buffered events from the failed connection. Reconcile the archive and process the next completion on the replacement connection even when replay cursors differ.
+- T19–T24. Interrupt tab creation before publication, lose the Rex response or expire the lease before startup. A delayed wrapper cannot start an agent. Only a published ticket with valid ownership can start one agent once.
+- T22 and T24. Interrupt a prompt send before acknowledgement and replay its reply. Expect one send attempt and a held slot. Stale, idle or unrelated pane activity cannot release it. New working or done activity from the correct agent resolves the uncertainty. Closing the tab preserves a later queued reply without replaying the uncertain send.
 
 ## Reporting and release decision
 

@@ -80,7 +80,7 @@ func (w *watcher) nextProfile(role string) string {
 // capacity, and delivering a reply to it doesn't need a second slot.
 func holdsBoardSlot(r *records.Record) bool {
 	return r.Str("board_thread") != "" && (r.Str("board_running") == "true" || r.Str("board_reserved") == "true" ||
-		hasLocalClaim(r) || rollbackPending(r))
+		hasLocalClaim(r) || rollbackPending(r) || deliveryPending(r))
 }
 
 func (w *watcher) turnSlotsUsed() int {
@@ -187,7 +187,7 @@ func (w *watcher) openLead(r *records.Record, resume bool) error {
 	if channel := r.Str("board_channel"); channel != "" {
 		label += " / " + channel
 	}
-	sid, wid, opened := w.openLabeledWorkspace(r.Str("repo"), label, r.Str("name"), r.Str("path"), command)
+	sid, wid, opened := w.openManagedWindow(r, r.Str("repo"), label, r.Str("name"), r.Str("path"), command)
 	w.agentEnv = old
 	if !opened {
 		return fmt.Errorf("couldn't open Lead tab")
@@ -417,11 +417,18 @@ func (w *watcher) processLeadTask(t board.TaskView) error {
 }
 
 func (w *watcher) processDecisionTask(t board.TaskView) error {
+	return w.notifyDecision(t, "")
+}
+
+func (w *watcher) notifyDecision(t board.TaskView, reply string) error {
 	if t.Task.State != "blocked" {
 		return nil
 	}
 	parent := w.bindingByThread(t.Label("parent"))
 	if parent == nil || parent.Str("board_role") != "lead" || terminalTaskState(parent.Str("board_task_state")) {
+		return nil
+	}
+	if reply != "" && parent.Str("board_sent_notice") == reply {
 		return nil
 	}
 	if err := records.Update(parent.File, func(r *records.Record) {
@@ -432,21 +439,33 @@ func (w *watcher) processDecisionTask(t board.TaskView) error {
 	}); err != nil {
 		return err
 	}
-	return w.notifyBoardConversation(parent.Str("board_thread"))
+	return w.notifyReply(parent.Str("board_thread"), reply)
 }
 
 func (w *watcher) notifyBoardConversation(id string) error {
+	return w.notifyReply(id, "")
+}
+
+func (w *watcher) notifyReply(id, reply string) error {
 	r := w.bindingByThread(id)
 	if r == nil || !w.board.routed(r) || r.Str("status") == "deleted" || terminalTaskState(r.Str("board_task_state")) {
 		return nil
 	}
-	if r.Str("board_pending_notice") != "true" {
-		if err := records.Update(r.File, func(cur *records.Record) { cur.SetString("board_pending_notice", "true") }); err != nil {
+	if reply != "" && r.Str("board_sent_notice") == reply {
+		return nil
+	}
+	if r.Str("board_pending_notice") != "true" || (reply != "" && reply != r.Str("board_notice_id")) {
+		if err := records.Update(r.File, func(cur *records.Record) {
+			cur.SetString("board_pending_notice", "true")
+			if reply != "" {
+				cur.SetString("board_notice_id", reply)
+			}
+		}); err != nil {
 			return err
 		}
 		r.SetString("board_pending_notice", "true")
 	}
-	if rollbackPending(r) {
+	if rollbackPending(r) || deliveryPending(r) {
 		return nil
 	}
 	if r.Str("board_role") == "lead" {
@@ -473,7 +492,7 @@ func (w *watcher) notifyExistingBinding(r *records.Record) error {
 }
 
 func (w *watcher) notifyHeldBinding(r *records.Record, held bool) error {
-	if r.Str("board_running") == "true" || (!held && r.Str("board_reserved") == "true") {
+	if deliveryPending(r) || r.Str("board_running") == "true" || (!held && r.Str("board_reserved") == "true") {
 		return nil
 	}
 	if !held && !holdsBoardSlot(r) && w.turnSlotsUsed() >= w.board.config.MaxActive {
@@ -504,18 +523,7 @@ func (w *watcher) notifyHeldBinding(r *records.Record, held bool) error {
 		}
 		return w.restartManagedBinding(r)
 	}
-	if err := w.verifyDelivery(r); err != nil {
-		return err
-	}
-	if !w.rex.Send(r.Str("session_id"), blocks[0], boardWakePrompt(r)+"\r") {
-		return fmt.Errorf("managed pane did not accept the Board prompt")
-	}
-	return records.Update(r.File, func(r *records.Record) {
-		markTurnStarted(r)
-		r.SetString("board_reserved", "false")
-		r.SetString("board_pending_notice", "false")
-		r.SetNull("board_decision_notice")
-	})
+	return w.sendBoardPrompt(r, blocks[0])
 }
 
 func (w *watcher) resumeManagedBinding(r *records.Record) error {

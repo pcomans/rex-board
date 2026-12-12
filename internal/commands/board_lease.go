@@ -39,6 +39,8 @@ func leaseActive(r *records.Record) bool {
 }
 
 func clearLease(r *records.Record) {
+	r.SetNull("board_launch")
+	r.SetNull("board_send_at")
 	r.SetNull("board_claim_actor")
 	r.SetNull("board_claim_epoch")
 	r.SetNull("board_fencing")
@@ -226,12 +228,7 @@ func (a *App) leaseAgentPresent(r *records.Record, p *leaseProcess) bool {
 func (a *App) publishManagedTab(before *records.Record, sid, wid string, resume bool) error {
 	published := false
 	err := records.Update(before.File, func(cur *records.Record) {
-		for _, key := range []string{"status", "board_identity", "board_thread", "board_task_id", "board_role", "board_claim_actor", "board_claim_epoch", "session_id", "window_id"} {
-			if cur.Str(key) != before.Str(key) {
-				return
-			}
-		}
-		if (cur.Str("board_role") == "worker" || cur.Str("board_claim_actor") != "") && !leaseActive(cur) {
+		if !sameLaunchBinding(before, cur) {
 			return
 		}
 		cur.SetString("status", "active")
@@ -249,8 +246,7 @@ func (a *App) publishManagedTab(before *records.Record, sid, wid string, resume 
 		}
 		if !resume {
 			markTurnStarted(cur)
-			cur.SetNull("board_decision_notice")
-			cur.SetString("board_pending_notice", "false")
+			consumeNotices(cur)
 		}
 		published = true
 	})
@@ -269,6 +265,7 @@ func (a *App) publishManagedTab(before *records.Record, sid, wid string, resume 
 // The launch lost its claim before publication. Keep the exact rejected
 // tab separate from the binding, which may already describe a newer claim.
 func (a *App) rollbackBoardTab(r *records.Record, sid, wid string) error {
+	a.cancelLaunch(r)
 	if a.rex.CloseWindow(sid, wid) {
 		return nil
 	}

@@ -9,7 +9,7 @@ Board owns task state. Rex reports tabs and processes. A local binding records w
 3. Workers require a live claim for every launch and delivery. Match the full actor, epoch and unexpired lease. A claim seen only in a Board listing confers no local authority.
 4. A claimed agent occupies one slot even while idle. A discussion occupies one while running or awaiting a resume prompt. A rejected tab retains capacity until closure is confirmed. Unknown occupancy pauses new dispatch.
 5. A closed tab does not settle a task. Retain the checkout, branch and conversation. Unverified checkouts stay untouched. A locally deleted checkout stays deleted.
-6. A task transition can stop execution even when no new turn is allowed. Only a successful event handler advances the channel cursor. A retry targets the original thread. A failed effect prevents later events from skipping its cursor.
+6. A task transition can stop execution even when no new turn is allowed. Only a successful event handler advances the channel cursor. A retry targets the original thread. A failed effect cancels that tail and discards its buffered inputs. The new tail starts at the last saved checkpoint. Recovery never depends on seeing the same opaque cursor again.
 
 ## Entry points
 
@@ -42,12 +42,22 @@ Board owns task state. Rex reports tabs and processes. A local binding records w
 
 The event loop cannot issue a second claim during a synchronous claim call. The watcher saves the reservation with its confirmed actor and epoch. If interrupted before saving, it treats the remote claim as foreign until the task becomes ready. Older inactive reservations without claims, prompts or pending closure can be cleared during reconciliation.
 
-A verified checkout is recorded before opening Rex. A retry checks its repository, path, branch, process use and review commit. A crash before verification leaves the directory for inspection. Board and Rex have no shared transaction. There is still a gap if Rex starts a process and the watcher dies before receiving or saving its tab ID. A successful prompt send and its local acknowledgement are also separate operations.
+A verified checkout is recorded before opening Rex. A retry checks its repository, path, branch, process use and review commit. A crash before verification leaves the directory for inspection. Board, Rex and the local record have no shared transaction. Recovery uses a sequence of durable steps with narrowly scoped compensation.
+
+| Boundary | Recovery |
+| --- | --- |
+| Before opening Rex | Save a unique launch ticket. Rex starts a wrapper that waits up to 30 seconds for publication. |
+| Lost Rex response or interrupted publication | Cancel the unpublished ticket on failure or restart. A delayed wrapper exits without starting an agent. Retry from current Board state. |
+| Tab published | The wrapper consumes its ticket once under the record lock after checking the tab IDs and any required lease. If the wrapper exits before starting the agent, reconcile the published tab through Rex. |
+| Before sending a wake | Record the pane, timestamp and last queued reply ID, reserve capacity and consume the queued notices together. A replay of that reply does not cause another send. |
+| Missing send acknowledgement | Keep the reservation. Only newer working or done activity from the verified agent in that pane resolves the uncertainty. Queue later replies separately. Confirmed closure releases the delivery hold without scheduling the uncertain prompt again. |
+
+Activity is evidence of a turn. It cannot prove which text the agent saw. An interruption just before sending can leave a wake undelivered. Retrying automatically could duplicate work.
 
 ## Board contract
 
 The [task documentation](https://github.com/vercel/board/blob/main/packages/board/docs/01-board/11-tasks.md) describes promotion, dependency readiness and claim expiry. A failed or canceled child leaves dependents waiting. The [CLI reference](https://github.com/vercel/board/blob/main/packages/board/docs/04-reference/01-cli.md) distinguishes the channel cursor for tail replay from task pagination.
 
-The [CLI claim store](https://github.com/vercel/board/blob/main/packages/board/src/cli/claims.ts) keeps proof by Board, task and profile. The [server](https://github.com/vercel/board/blob/main/packages/board/src/server/tasks.ts) checks epoch, token and expiry on claim writes. The watcher never copies the token. Another local process using the same profile can replace the stored proof between a read and a write. The watcher checks the renewal response too. This cannot make two CLI calls atomic.
+The [CLI claim store](https://github.com/vercel/board/blob/main/packages/board/src/cli/claims.ts) keeps proof by Board, task and profile. The [server](https://github.com/vercel/board/blob/main/packages/board/src/server/tasks.ts) checks epoch, token and expiry on claim writes. The watcher never copies the token. Another local process using the same profile can replace the stored proof between a read and a write. The watcher checks the renewal response too. This cannot make two CLI calls atomic. The [SDK](https://github.com/vercel/board/blob/main/packages/board/docs/04-reference/02-board.md#tasks) accepts explicit epoch and token proof. The CLI keeps the token private, so switching renewal alone to the SDK would require access to that private store.
 
 The wire adapter follows the installed CLI and hosted responses. Treat IDs as opaque even when upstream examples show numbers.

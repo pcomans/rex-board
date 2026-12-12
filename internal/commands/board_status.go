@@ -32,7 +32,7 @@ func (w *watcher) boardAgentStatus(sid, bid string, r *records.Record, s rex.Sta
 	if !ok || len(blocks) != 1 || blocks[0] != bid {
 		return
 	}
-	if r.Str("board_block") == "" || r.Str("board_need_prompt") == "true" || w.uncertain[r.File] {
+	if deliveryPending(r) || r.Str("board_block") == "" || r.Str("board_need_prompt") == "true" || w.uncertain[r.File] {
 		name, known := w.foregroundAgent(sid, blocks)
 		if !known || name == "" || name != r.Str("agent") {
 			return
@@ -44,6 +44,12 @@ func (w *watcher) boardAgentStatus(sid, bid string, r *records.Record, s rex.Sta
 		}
 	}
 	delete(w.uncertain, r.File)
+	if deliveryPending(r) {
+		if w.reconcileDelivery(r, bid, s) && s.State == "done" {
+			w.processNextBoardTasks()
+		}
+		return
+	}
 	needPrompt := r.Str("board_need_prompt") == "true"
 	if s.State == "idle" && needPrompt {
 		current, allowed := w.resumeAllowed(r)
@@ -51,22 +57,8 @@ func (w *watcher) boardAgentStatus(sid, bid string, r *records.Record, s rex.Sta
 			return
 		}
 		r = current
-		if err := w.verifyDelivery(r); err != nil {
+		if err := w.sendBoardPrompt(r, bid); err != nil {
 			w.logf("Board delivery: %v", err)
-			return
-		}
-		if !w.rex.Send(sid, bid, boardWakePrompt(r)+"\r") {
-			w.logf("%s: agent ready, but Board wakeup wasn't taken", r.Str("name"))
-			return
-		}
-		if err := records.Update(r.File, func(r *records.Record) {
-			r.SetString("board_need_prompt", "false")
-			markTurnStarted(r)
-			r.SetString("board_reserved", "false")
-			r.SetString("board_pending_notice", "false")
-			r.SetNull("board_decision_notice")
-		}); err != nil {
-			w.logf("%s: %v", r.File, err)
 		}
 		return
 	}

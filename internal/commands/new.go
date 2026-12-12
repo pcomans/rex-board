@@ -302,7 +302,12 @@ func (a *App) createBranchWorkspace(repo, branch, base, agentChoice, pr, prompt 
 				return refuse("cannot verify worker after checkout: %v", err)
 			}
 		}
-		if sid, wid, opened = a.openWorkspace(repo, name, dir, start); !opened {
+		if pendingBoard != nil {
+			sid, wid, opened = a.openManagedWindow(pendingBoard, repo, a.repoLabel(repo), name, dir, start)
+		} else {
+			sid, wid, opened = a.openWorkspace(repo, name, dir, start)
+		}
+		if !opened {
 			return refuse("couldn't open a Rex tab")
 		}
 		if interrupted() {
@@ -331,16 +336,13 @@ func (a *App) createBranchWorkspace(repo, branch, base, agentChoice, pr, prompt 
 			// expired claim from the snapshot used to begin workspace setup.
 			published := false
 			err := records.Update(sf, func(cur *records.Record) {
-				if cur.Str("status") != "pending" || cur.Str("board_task_id") != pendingBoard.Str("board_task_id") {
-					return
-				}
-				if cur.Str("board_role") == "worker" && (!leaseActive(cur) || leaseOwner(cur) != leaseOwner(pendingBoard)) {
+				if cur.Str("status") != "pending" || !sameLaunchBinding(pendingBoard, cur) {
 					return
 				}
 				publish(cur)
 				markTurnStarted(cur)
 				cur.SetString("board_reserved", "false")
-				cur.SetString("board_pending_notice", "false")
+				consumeNotices(cur)
 				published = true
 			})
 			if err != nil {

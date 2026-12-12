@@ -382,6 +382,11 @@ func (w *watcher) resync() {
 			if !w.board.routed(r) {
 				continue
 			}
+			if r.Has("board_launch") && r.Str("status") != "active" {
+				// No publication means the wrapper cannot start an agent.
+				w.cancelLaunch(r)
+				w.board.retryTask(r.Str("board_channel"), r.Str("board_thread"))
+			}
 			if orphanReservation(r) {
 				if err := records.Update(r.File, func(cur *records.Record) {
 					if orphanReservation(cur) {
@@ -409,6 +414,15 @@ func (w *watcher) resync() {
 		name, known := w.foregroundAgent(sid, blocks)
 		if !known || (name != "" && name != r.Str("agent")) {
 			w.uncertain[r.File] = true
+			continue
+		}
+		if deliveryPending(r) {
+			if name != "" && len(blocks) == 1 {
+				states, ok := w.rex.ProgramStatus(sid, blocks[0])
+				if ok && len(states) == 1 {
+					w.reconcileDelivery(r, blocks[0], states[0])
+				}
+			}
 			continue
 		}
 		if r.Str("board_need_prompt") == "true" {

@@ -322,7 +322,13 @@ func (a *App) restore(args []string, freshPrompt string) Status {
 		return refuse("cannot verify the retained checkout or worker lease")
 	}
 	cmd := a.managedCommand(command)
-	sid, wid, ok := a.openWorkspace(repo, r.Or("display", "name"), dir, cmd)
+	var sid, wid string
+	var ok bool
+	if r.Str("board_role") == "worker" {
+		sid, wid, ok = a.openManagedWindow(r, repo, a.repoLabel(repo), r.Or("display", "name"), dir, cmd)
+	} else {
+		sid, wid, ok = a.openWorkspace(repo, r.Or("display", "name"), dir, cmd)
+	}
 	if !ok {
 		return refuse("couldn't open a Rex tab")
 	}

@@ -575,8 +575,9 @@ func TestDeletedWorkerReadyDoesNotBlockChannel(t *testing.T) {
 	}
 	event := board.Event{Type: "task.ready", Cursor: "after-delete"}
 	event.Payload.ID = r.Str("board_thread")
-	w.handleBoard(boardInput{channel: "work", event: event})
-	if w.board.SnapshotCursor(w.App, "work") != event.Cursor || w.board.eventBlocked("work", "next") || w.turnSlotsUsed() != 0 || status(t, r) != "deleted" {
+	tail := &boardTail{cancel: w.board.cancel}
+	w.handleBoard(boardInput{channel: "work", tail: tail, event: event})
+	if w.board.SnapshotCursor(w.App, "work") != event.Cursor || tail.failed || w.turnSlotsUsed() != 0 || status(t, r) != "deleted" {
 		t.Fatal("deleted worker blocked dispatch or was recreated")
 	}
 }

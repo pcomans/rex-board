@@ -209,12 +209,15 @@ func (a *App) tabClosed(r *records.Record) error {
 			if cur.Str("window_id") != r.Str("window_id") || cur.Str("session_id") != r.Str("session_id") || cur.Str("status") != "active" {
 				return
 			}
+			resume := !deliveryPending(cur) || cur.Str("board_pending_notice") == "true"
 			closedAt(cur, "closed", epoch.Now())
+			cur.SetNull("board_launch")
+			cur.SetNull("board_send_at")
 			cur.SetNull("board_need_prompt")
 			cur.SetNull("board_block")
 			cur.SetString("board_running", "false")
 			cur.SetString("board_reserved", "false")
-			cur.SetString("board_need_resume", "true")
+			cur.SetString("board_need_resume", fmt.Sprint(resume))
 		})
 	}
 	if err := recordBranch(r); err != nil {

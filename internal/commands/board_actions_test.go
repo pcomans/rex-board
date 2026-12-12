@@ -171,18 +171,31 @@ func TestClaimThenOpenKeepsIdentity(t *testing.T) {
 	}
 }
 
-func TestFailedEventBlocksLaterCursorUntilReplay(t *testing.T) {
-	w, _ := testBoardWatcher(t, &standIn{}, 1)
-	w.board.failEvent("work", "cursor-one")
-	if w.board.eventBlocked("work", "cursor-one") {
-		t.Fatal("event should be allowed to replay itself")
+func TestFailedEventBlocksOnlyItsOwnTail(t *testing.T) {
+	w, r := testBoardWatcher(t, &standIn{}, 1)
+	defer w.board.Stop()
+	ctx, cancel := context.WithCancel(w.board.ctx)
+	defer cancel()
+	old := &boardTail{cancel: cancel}
+	event := board.Event{Type: "task.claimed", Cursor: "failed"}
+	event.Payload.ID = r.Str("board_thread")
+	w.board.client.Run = func(context.Context, ...string) ([]byte, error) { return nil, context.DeadlineExceeded }
+	w.handleBoard(boardInput{channel: "work", tail: old, event: event})
+	if ctx.Err() == nil {
+		t.Fatal("failed tail still running")
 	}
-	if !w.board.eventBlocked("work", "cursor-later") {
-		t.Fatal("later event skipped a failed cursor")
+	later := board.Event{Type: "unrelated", Cursor: "later"}
+	w.handleBoard(boardInput{channel: "work", tail: old, event: later})
+	if w.board.SnapshotCursor(w.App, "work") != "" {
+		t.Fatal("skipped failed event")
 	}
-	w.board.clearFailure("work", "cursor-one")
-	if w.board.eventBlocked("work", "cursor-later") {
-		t.Fatal("successful replay left the channel poisoned")
+	_, stop := context.WithCancel(w.board.ctx)
+	defer stop()
+	fresh := &boardTail{cancel: stop}
+	w.handleBoard(boardInput{channel: "work", tail: fresh, event: board.Event{Type: "unrelated", Cursor: "replayed"}})
+	w.handleBoard(boardInput{channel: "work", tail: old, event: later})
+	if w.board.SnapshotCursor(w.App, "work") != "replayed" {
+		t.Fatal("old failure poisoned replacement or stale event advanced cursor")
 	}
 }
 

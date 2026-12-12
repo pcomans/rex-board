@@ -133,7 +133,9 @@ The [execution and recovery map](BOARD_EXECUTION.md) describes how events, retri
 
 There is one kernel-locked watcher/dispatcher per machine. Durable worktrees are unlimited; active execution is bounded. An idle conversation without a claim releases its slot. An agent holding a claim keeps its slot between turns. Queued replies to that agent do not need another free slot. Starting or restoring always requires capacity. Before starting a queued Lead, the dispatcher rereads the thread and skips tasks claimed elsewhere. Replayed Board events are idempotent through task/thread bindings.
 
-After reconnecting, the dispatcher pauses new claims if it cannot verify which managed panes are occupied. Failed startup listings retry from the saved replay point. A failed claim triggers a fresh read of that task after a delay.
+A managed agent waits until the watcher saves its Rex tab IDs. If Rex never confirms a prompt send, the watcher holds the slot and waits for new working or done activity in that pane. An idle pane alone cannot confirm delivery. If the slot stays occupied, inspect the tab and Board thread. Once it is safe to close the tab, close it and post a new reply if work is still needed.
+
+After reconnecting, the dispatcher pauses new claims if it cannot verify which managed panes are occupied. After a failed event or startup listing, the watcher discards buffered events from that connection and retries from the saved replay point. A failed claim triggers a fresh read of that task after a delay.
 
 Each owned claim renews independently of checkout and dispatch work. Board assigns a new claim number (epoch) each time a task is claimed, even by the same profile. The watcher checks the full actor and epoch before resuming or renewing a claim and checks the renewal response again. The watcher identifies the agent in its managed pane and tracks that process through macOS. An idle agent can renew. If the agent exits or the watcher cannot verify it, the shell left in the tab cannot extend the lease. Exit alone never completes a task.
 
