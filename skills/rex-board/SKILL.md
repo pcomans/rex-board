@@ -35,6 +35,8 @@ The watcher and the agent run in different environments. A healthy watcher can d
 
 If the CLI reports an unreachable API, check sandbox network access before changing credentials. When the owner wants Codex auto mode, use `codex --approve-for-me`, `codex resume --approve-for-me {id}` and `codex resume --approve-for-me --last` in the corresponding agent command fields. This keeps the workspace sandbox and routes permission requests to automatic review. A reviewer setting alone cannot enable requests that the launch policy forbids.
 
+A successful read proves visibility. If the launch environment is in doubt, compare the profile from `vercel board whoami --json` inside the agent with the Rex binding. A null profile can mean writes would appear under the user’s name. Stop before writing and restore the inherited `BOARD_PROFILE`. Changing team scope does not restore the agent identity.
+
 After a configuration change, reload Rex and verify the agent actually read the thread. Existing conversations retain their agent when the default changes. On resume, a prompt visible in the composer may still be waiting for Enter.
 
 ## When progress stops
