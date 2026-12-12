@@ -39,7 +39,7 @@ The prefix is Board state, not the agent's streaming state:
 | `■` | `canceled` |
 | `⌫` | `cleanup=delete` requested, awaiting local confirmation |
 
-A claimed agent may be between turns; Rex separately reports model working/idle/done states. PR badges remain on coding workers.
+A claimed agent may be between turns. Rex separately reports whether the model is working, idle or done. Board tabs omit the inactivity clock. Coding workers keep their PR badges.
 
 ## Install
 

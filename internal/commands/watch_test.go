@@ -252,28 +252,36 @@ func TestRefreshStale(t *testing.T) {
 	}
 }
 
-// A Board event changes the prefix without changing the task's display name,
-// and a rename made under the old icon is still adopted rather than keeping
-// that icon as part of the name.
+// A Board tab keeps the user's rename and PR badge but drops any old clock.
 func TestBoardStateChangesTheTabMark(t *testing.T) {
-	s := &standIn{answers: map[string]string{
-		view("s1"):                      strings.Replace(oneTab, "● sleepy", "⏸ mine", 1),
-		"window rename -s s1 w1 ▶ mine": "",
-	}}
-	a := testApp(t, s)
-	r := sleepy(t, a)
-	r.SetString("board_task_state", "claimed")
-	r.SetString("display", "mine")
-	r.SetString("created_at", epoch.Now())
-	if err := r.Write(); err != nil {
-		t.Fatal(err)
-	}
-	w := a.newWatcher()
-	if !w.relabel(r, false) {
-		t.Fatal("the task state wasn't rendered")
-	}
-	if got := renamedTo(s); len(got) != 1 || got[0] != "▶ mine" {
-		t.Errorf("renames %q", got)
+	for _, tc := range []struct{ role, state, want string }{
+		{"lead", "", "● mine"},
+		{"lead", "waiting", "⏸ mine"},
+		{"worker", "claimed", "▶ mine · PR#7 open"},
+	} {
+		t.Run(tc.role+"-"+tc.state, func(t *testing.T) {
+			label := "▷ mine"
+			if tc.role == "worker" {
+				label += " · PR#7 open"
+			}
+			s := &standIn{answers: map[string]string{
+				view("s1"):                          strings.Replace(oneTab, "● sleepy", label, 1),
+				"window rename -s s1 w1 " + tc.want: "",
+			}}
+			a := testApp(t, s)
+			r := sleepy(t, a)
+			r.SetString("board_thread", "msg_thread")
+			r.SetString("board_role", tc.role)
+			r.SetString("board_task_state", tc.state)
+			r.SetString("created_at", "2020-01-01T00:00:00Z")
+			if err := r.Write(); err != nil {
+				t.Fatal(err)
+			}
+			a.newWatcher().relabel(r, false)
+			if got := renamedTo(s); len(got) != 1 || got[0] != tc.want {
+				t.Errorf("renames %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

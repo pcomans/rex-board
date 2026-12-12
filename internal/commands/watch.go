@@ -653,7 +653,7 @@ func (w *watcher) relabel(r *records.Record, slow bool) (renamed bool) {
 	if badge != "" {
 		want += " · " + badge
 	}
-	if w.stale(r) {
+	if r.Str("board_thread") == "" && w.stale(r) {
 		want += " " + staleMark
 	}
 	renamed = current != want
