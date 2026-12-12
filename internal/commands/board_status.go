@@ -37,21 +37,10 @@ func (w *watcher) boardAgentStatus(sid, bid string, r *records.Record, s rex.Sta
 		if !known || name == "" || name != r.Str("agent") {
 			return
 		}
-		if r.Str("board_block") == "" {
-			if err := records.Update(r.File, func(cur *records.Record) { cur.SetString("board_block", bid) }); err != nil {
-				return
-			}
-		}
-	}
-	delete(w.uncertain, r.File)
-	if deliveryPending(r) {
-		if w.reconcileDelivery(r, bid, s) && s.State == "done" {
-			w.processNextBoardTasks()
-		}
-		return
 	}
 	needPrompt := r.Str("board_need_prompt") == "true"
 	if s.State == "idle" && needPrompt {
+		delete(w.uncertain, r.File)
 		current, allowed := w.resumeAllowed(r)
 		if !allowed {
 			return
@@ -62,22 +51,65 @@ func (w *watcher) boardAgentStatus(sid, bid string, r *records.Record, s rex.Sta
 		}
 		return
 	}
-	switch s.State {
-	case "working":
-		_ = records.Update(r.File, func(r *records.Record) {
-			markTurnStarted(r)
-			r.SetString("board_reserved", "false")
-		})
-	case "idle", "done":
-		if needPrompt {
+	if w.applyBoardStatus(r, bid, s) {
+		delete(w.uncertain, r.File)
+		if s.State != "working" {
+			w.processNextBoardTasks()
+		}
+	}
+}
+
+// Both live events and reconnect snapshots must be newer than the turn
+// and every report already applied to this pane. Rex timestamps describe
+// when the agent reported, independent of delays in the watch loop.
+func (w *watcher) applyBoardStatus(r *records.Record, bid string, s rex.Status) bool {
+	if s.State != "working" && s.State != "done" && s.State != "idle" {
+		return false
+	}
+	at := leaseDeadline(s.UpdatedAt)
+	after := func(cur *records.Record, key string) bool {
+		if !cur.Has(key) {
+			return !at.IsZero()
+		}
+		previous := leaseDeadline(cur.Str(key))
+		return !previous.IsZero() && at.After(previous)
+	}
+	fresh := func(cur *records.Record) bool {
+		if cur.Str("status") != "active" || (cur.Has("board_block") && cur.Str("board_block") != bid) ||
+			!after(cur, "board_status_at") {
+			return false
+		}
+		if deliveryPending(cur) {
+			// Idle is also emitted on startup and cannot prove delivery.
+			return s.State != "idle" && cur.Str("board_block") == bid && after(cur, "board_send_at")
+		}
+		if cur.Str("board_need_prompt") == "true" {
+			return false
+		}
+		return after(cur, "board_turn_at")
+	}
+	if !fresh(r) {
+		return false
+	}
+	applied := false
+	err := records.Update(r.File, func(cur *records.Record) {
+		if !sameLaunchBinding(r, cur) || !fresh(cur) {
 			return
 		}
-		_ = records.Update(r.File, func(r *records.Record) {
-			r.SetString("board_running", "false")
-			r.SetString("board_reserved", "false")
-		})
-		w.processNextBoardTasks()
+		if deliveryPending(cur) {
+			cur.SetString("board_turn_at", cur.Str("board_send_at"))
+			cur.SetNull("board_send_at")
+		}
+		cur.SetString("board_block", bid)
+		cur.SetString("board_status_at", s.UpdatedAt)
+		cur.SetString("board_reserved", "false")
+		cur.SetString("board_running", fmt.Sprint(s.State == "working"))
+		applied = true
+	})
+	if err != nil {
+		w.logf("Board status: %v", err)
 	}
+	return err == nil && applied
 }
 
 // processNextBoardTasks fills newly available execution capacity from current

@@ -252,10 +252,8 @@ func (w *watcher) processWorkerTask(t board.TaskView) error {
 	}
 	// Board makes the parent ready after its last prerequisite. Waking it
 	// on each success can start an integration turn before it has a claim.
-	if parent := t.Label("parent"); parent != "" && (t.Task.State == "blocked" || t.Task.State == "failed" || t.Task.State == "canceled") {
-		if lead := w.bindingByThread(parent); lead != nil && lead.Str("board_role") == "lead" {
-			return errors.Join(err, w.notifyBoardConversation(parent))
-		}
+	if t.Label("parent") != "" && (t.Task.State == "blocked" || t.Task.State == "failed" || t.Task.State == "canceled") {
+		return errors.Join(err, w.notifyParent(t, "", false))
 	}
 	return err
 }
@@ -417,29 +415,50 @@ func (w *watcher) processLeadTask(t board.TaskView) error {
 }
 
 func (w *watcher) processDecisionTask(t board.TaskView) error {
-	return w.notifyDecision(t, "")
+	return w.notifyParent(t, "", true)
 }
 
-func (w *watcher) notifyDecision(t board.TaskView, reply string) error {
-	if t.Task.State != "blocked" {
-		return nil
-	}
+// A listing describes a state, not a new request for attention. Remember the
+// transition per child on the parent even after the pending wake is consumed.
+// A later claim has its own epoch. Replies are independent of task changes.
+func (w *watcher) notifyParent(t board.TaskView, reply string, decision bool) error {
 	parent := w.bindingByThread(t.Label("parent"))
 	if parent == nil || parent.Str("board_role") != "lead" || terminalTaskState(parent.Str("board_task_state")) {
 		return nil
 	}
-	if reply != "" && parent.Str("board_sent_notice") == reply {
+	key := "board_child_state_" + t.ID()
+	replyKey := "board_child_reply_" + t.ID()
+	if decision && t.Task.State != "blocked" {
+		if !parent.Has(key) {
+			return nil
+		}
+		return records.Update(parent.File, func(cur *records.Record) { cur.SetNull(key) })
+	}
+	transition := fmt.Sprintf("%s/%d", t.Task.State, t.Task.Epoch)
+	if (reply == "" && parent.Str(key) == transition) || (reply != "" && parent.Str(replyKey) == reply) {
+		if parent.Str("board_pending_notice") == "true" {
+			return w.dispatchLead(parent)
+		}
 		return nil
 	}
-	if err := records.Update(parent.File, func(r *records.Record) {
-		pending := strings.Fields(r.Str("board_decision_notice"))
-		if !slices.Contains(pending, t.ID()) {
-			r.SetString("board_decision_notice", strings.Join(append(pending, t.ID()), " "))
+	// Persist the reason and the pending wake together. If dispatch fails,
+	// replay can retry the pending wake without creating a second one.
+	if err := records.Update(parent.File, func(cur *records.Record) {
+		cur.SetString(key, transition)
+		cur.SetString("board_pending_notice", "true")
+		if reply != "" {
+			cur.SetString(replyKey, reply)
+		}
+		if decision {
+			pending := strings.Fields(cur.Str("board_decision_notice"))
+			if !slices.Contains(pending, t.ID()) {
+				cur.SetString("board_decision_notice", strings.Join(append(pending, t.ID()), " "))
+			}
 		}
 	}); err != nil {
 		return err
 	}
-	return w.notifyReply(parent.Str("board_thread"), reply)
+	return w.notifyBoardConversation(parent.Str("board_thread"))
 }
 
 func (w *watcher) notifyBoardConversation(id string) error {

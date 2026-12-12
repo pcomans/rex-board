@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"github.com/pcomans/rex-board/internal/records"
-	"github.com/pcomans/rex-board/internal/rex"
 )
 
 // A wake always asks for the whole thread, so one delivery can consume
@@ -65,33 +64,4 @@ func (w *watcher) sendBoardPrompt(r *records.Record, bid string) error {
 		cur.SetString("board_running", "true")
 		cur.SetString("board_reserved", "false")
 	})
-}
-
-// Idle alone is also emitted on startup. It cannot establish that a
-// command crossed the terminal boundary. Never infer delivery from a
-// different pane, an old report, or an unrecognized process.
-func (w *watcher) reconcileDelivery(r *records.Record, bid string, s rex.Status) bool {
-	if bid != r.Str("board_block") || (s.State != "working" && s.State != "done") {
-		return false
-	}
-	at := r.Str("board_send_at")
-	sent, err := time.Parse(time.RFC3339Nano, at)
-	if err != nil || !leaseDeadline(s.UpdatedAt).After(sent) {
-		return false
-	}
-	resolved := false
-	err = records.Update(r.File, func(cur *records.Record) {
-		if cur.Str("board_send_at") != at || cur.Str("board_block") != bid || !sameLaunchBinding(r, cur) {
-			return
-		}
-		cur.SetNull("board_send_at")
-		cur.SetString("board_turn_at", at)
-		cur.SetString("board_reserved", "false")
-		cur.SetString("board_running", fmt.Sprint(s.State == "working"))
-		resolved = true
-	})
-	if err != nil {
-		w.logf("Board delivery recovery: %v", err)
-	}
-	return err == nil && resolved
 }

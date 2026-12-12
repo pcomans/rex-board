@@ -98,6 +98,10 @@ The section numbers refer to REQUIREMENTS.md. **Local** includes focused tests a
 - T19–T24. Refuse the first archive while a process still uses the folder. Discard buffered events from the failed connection. Reconcile the archive and process the next completion on the replacement connection even when replay cursors differ.
 - T19–T24. Interrupt tab creation before publication, lose the Rex response or expire the lease before startup. A delayed wrapper cannot start an agent. Only a published ticket with valid ownership can start one agent once.
 - T22 and T24. Interrupt a prompt send before acknowledgement and replay its reply. Expect one send attempt and a held slot. Stale, idle or unrelated pane activity cannot release it. New working or done activity from the correct agent resolves the uncertainty. Closing the tab preserves a later queued reply without replaying the uncertain send.
+- T06–T07. Restart between opening a channel tail and acknowledging its first event. The new tail uses the saved initial cursor even if the channel has advanced. An unreadable checkpoint cannot be replaced with a new starting position.
+- T19–T24. Run a label refresh during tab creation. The watcher can still publish the original tab and the wrapper consumes the ticket once.
+- T22 and T24. Deliver stale, equal-time and reordered status reports across a restart. Earlier completion cannot release a newer turn, and earlier working activity cannot reopen a completed turn.
+- T23. Replay a blocked decision and a failed worker after the Lead consumes their notices. Neither queues another turn. A new answer or a newly blocked decision still queues one.
 
 ## Reporting and release decision
 

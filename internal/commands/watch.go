@@ -250,7 +250,7 @@ func (w *watcher) round() {
 // tabs with "name · PR#123 open", once.
 func (a *App) Refresh() Status {
 	w := a.newWatcher()
-	w.resync()
+	w.refreshActivity()
 	w.relabelAll()
 	return Status{}
 }
@@ -373,9 +373,20 @@ func (w *watcher) workspaceOfBlock(sid, bid string) *records.Record {
 	}
 }
 
-// resync reads what can't be followed from where it was: each workspace
-// agent's state as Rex holds it now.
+// refreshActivity samples the activity used by tab labels.
+func (w *watcher) refreshActivity() {
+	for _, r := range w.activeCached() {
+		sid := r.Str("session_id")
+		if win, ok := w.window(sid, r.Str("window_id")); ok {
+			w.noteActivity(r, agentActive(w.rex, sid, win.Blocks()))
+		}
+	}
+}
+
+// Only the serialized watch loop can conclude that an unpublished launch
+// was interrupted. A separate refresh may see it while Rex is opening it.
 func (w *watcher) resync() {
+	w.refreshActivity()
 	w.uncertain = make(map[string]bool)
 	if w.board != nil {
 		for _, r := range w.workspaces() {
@@ -403,41 +414,27 @@ func (w *watcher) resync() {
 	}
 	for _, r := range w.activeCached() {
 		sid := r.Str("session_id")
-		win, ok := w.window(sid, r.Str("window_id"))
-		if ok {
-			w.noteActivity(r, agentActive(w.rex, sid, win.Blocks()))
-		}
 		if w.board == nil || !w.board.routed(r) {
 			continue
 		}
+		win, _ := w.window(sid, r.Str("window_id"))
 		blocks := managedBlocks(r, win)
 		name, known := w.foregroundAgent(sid, blocks)
 		if !known || (name != "" && name != r.Str("agent")) {
 			w.uncertain[r.File] = true
 			continue
 		}
-		if deliveryPending(r) {
-			if name != "" && len(blocks) == 1 {
-				states, ok := w.rex.ProgramStatus(sid, blocks[0])
-				if ok && len(states) == 1 {
-					w.reconcileDelivery(r, blocks[0], states[0])
-				}
-			}
-			continue
-		}
 		if r.Str("board_need_prompt") == "true" {
 			continue
 		}
-		if name != "" && r.Str("board_running") == "true" && len(blocks) == 1 {
+		if name != "" && len(blocks) == 1 {
 			states, ok := w.rex.ProgramStatus(sid, blocks[0])
-			if ok && turnFinished(r, states) {
-				_ = records.Update(r.File, func(cur *records.Record) {
-					if cur.Str("window_id") == r.Str("window_id") && turnFinished(cur, states) {
-						cur.SetString("board_running", "false")
-						cur.SetString("board_reserved", "false")
-					}
-				})
+			if ok && len(states) == 1 {
+				w.applyBoardStatus(r, blocks[0], states[0])
 			}
+		}
+		if deliveryPending(r) {
+			continue
 		}
 		if name == "" && (r.Str("board_running") == "true" || r.Str("board_reserved") == "true") {
 			_ = records.Update(r.File, func(r *records.Record) {

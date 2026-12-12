@@ -7,7 +7,6 @@ import (
 	"github.com/pcomans/rex-board/internal/board"
 	"github.com/pcomans/rex-board/internal/git"
 	"github.com/pcomans/rex-board/internal/records"
-	"github.com/pcomans/rex-board/internal/rex"
 )
 
 // Only these transitions can produce a turn. Task events still drive
@@ -183,14 +182,6 @@ func orphanReservation(r *records.Record) bool {
 func markTurnStarted(r *records.Record) {
 	r.SetString("board_running", "true")
 	r.SetString("board_turn_at", time.Now().UTC().Format(time.RFC3339Nano))
-}
-
-func turnFinished(r *records.Record, states []rex.Status) bool {
-	if len(states) != 1 || (states[0].State != "idle" && states[0].State != "done") {
-		return false
-	}
-	start := leaseDeadline(r.Str("board_turn_at"))
-	return !start.IsZero() && leaseDeadline(states[0].UpdatedAt).After(start)
 }
 
 func (w *watcher) preparedCheckout(r *records.Record) bool {

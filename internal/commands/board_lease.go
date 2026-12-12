@@ -236,6 +236,8 @@ func (a *App) publishManagedTab(before *records.Record, sid, wid string, resume 
 		cur.SetString("window_id", wid)
 		cur.SetNull("archived_at")
 		cur.SetNull("board_block")
+		cur.SetNull("board_status_at")
+		cur.SetNull("board_turn_at")
 		cur.SetString("board_running", fmt.Sprint(!resume))
 		cur.SetString("board_reserved", fmt.Sprint(resume))
 		cur.SetString("board_need_prompt", fmt.Sprint(resume))

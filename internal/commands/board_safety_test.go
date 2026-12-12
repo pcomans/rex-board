@@ -102,19 +102,24 @@ func TestManagedPaneAndShellIdentity(t *testing.T) {
 	if managedBlocks(r, win) != nil {
 		t.Fatal("guessed which split to use")
 	}
+	// A discussion releases its slot on idle. Claimed workers retain theirs.
+	clearLease(r)
+	r.SetString("board_role", "lead")
+	r.SetString("board_task_id", "")
+	r.SetString("board_task_state", "")
+	r.SetString("board_running", "true")
 	r.SetString("board_block", "main")
-	r.SetString("board_claim_actor", "")
 	if err := r.Write(); err != nil {
 		t.Fatal(err)
 	}
 	w.views["s9"] = rex.View{Windows: []rex.Window{win}}
 	for _, id := range []string{"popup", "other"} {
-		w.boardAgentStatus("s9", id, r, rex.Status{State: "idle"})
+		w.boardAgentStatus("s9", id, r, rex.Status{State: "idle", UpdatedAt: "2026-12-04T07:42:43.912006-08:00"})
 	}
 	if w.turnSlotsUsed() != 1 {
 		t.Fatal("wrong pane released slot")
 	}
-	w.boardAgentStatus("s9", "main", r, rex.Status{State: "idle"})
+	w.boardAgentStatus("s9", "main", r, rex.Status{State: "idle", UpdatedAt: "2026-12-04T07:42:43.912006-08:00"})
 	if w.turnSlotsUsed() != 0 {
 		t.Fatal("managed pane did not release slot")
 	}
@@ -278,7 +283,7 @@ func TestSnapshotListingRetriesBeforeTailDelivery(t *testing.T) {
 	input := b.Start(a)
 	select {
 	case item := <-input:
-		if item.snapshot == nil || item.snapshot.ID() != "old" || b.SnapshotCursor(a, "work") != "" {
+		if item.snapshot == nil || item.snapshot.ID() != "old" || b.SnapshotCursor(a, "work") != "original" {
 			t.Fatal("tail passed missing baseline")
 		}
 	case <-time.After(9 * time.Second):

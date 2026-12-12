@@ -9,19 +9,20 @@ Board owns task state. Rex reports tabs and processes. A local binding records w
 3. Workers require a live claim for every launch and delivery. Match the full actor, epoch and unexpired lease. A claim seen only in a Board listing confers no local authority.
 4. A claimed agent occupies one slot even while idle. A discussion occupies one while running or awaiting a resume prompt. A rejected tab retains capacity until closure is confirmed. Unknown occupancy pauses new dispatch.
 5. A closed tab does not settle a task. Retain the checkout, branch and conversation. Unverified checkouts stay untouched. A locally deleted checkout stays deleted.
-6. A task transition can stop execution even when no new turn is allowed. Only a successful event handler advances the channel cursor. A retry targets the original thread. A failed effect cancels that tail and discards its buffered inputs. The new tail starts at the last saved checkpoint. Recovery never depends on seeing the same opaque cursor again.
+6. A task transition can stop execution even when no new turn is allowed. Save the initial channel cursor before opening the first tail. After that, only a successful event handler advances the cursor. A retry targets the original thread. A failed effect cancels that tail and discards its buffered inputs. The new tail starts at the last saved checkpoint. Recovery never depends on seeing the same opaque cursor again.
 
 ## Entry points
 
 | Input | Decision and effect |
 | --- | --- |
-| Startup, Rex reconnect or settings reload | Reconcile reservations with the exact managed pane. Keep uncertain capacity. Recover pending prompts and persisted rollback attempts. Start lease supervision for recorded claims. |
+| Startup, Rex reconnect or settings reload | Only the locked watcher recovers launches and reconciles reservations. A one-shot refresh reads activity for labels. Keep uncertain capacity. Recover pending prompts and persisted rollback attempts. Start lease supervision for recorded claims. |
 | Initial thread listing, task snapshot, tail event or cursor replay | Route by exact channel and root. Recheck local claims against Board before applying queued snapshots. A stale discussion cannot authorize work. |
 | Original Lead post, queued Lead, capacity change or retry | Read the root through `dispatchLead`. Admit a discussion, claim an integration, use the current claim or wait. Replaying an open root alone cannot start another turn. |
-| Reply, decision or failed child | Store the notice. Wake only the responsible conversation when eligible. A busy agent reads pending replies on its next turn. |
+| Reply, decision or failed child | Record the child state and claim epoch together with the pending notice. Preserve this history after delivery. Track decision replies separately by message ID. Wake only the responsible conversation when eligible. A busy agent reads pending replies on its next turn. |
 | Worker ready or claim retry | Validate checkout and review prerequisites. Use the shared claim operation. Check ownership again after checkout and before opening Rex. |
 | Managed pane idle or failed resume | Recheck current ownership. Deliver a pending prompt to the verified agent or start fresh in a verified checkout after the old process exited. A read failure retries the exact pane and thread. |
 | Agent exit, renewed lease, expiry or reassignment | Agent exit stops renewal. Compare actor, epoch and deadline under the record lock. Close only the affected tab on loss. A prior timer cannot close a replacement. |
+| Live status or reconnect snapshot | Verify the pane and compare the report time to both the current turn and last accepted status under the record lock. A new pane starts its own history. |
 | Manual close or rejected launch | Confirm absence before marking closed. Preserve the exact IDs of a rejected tab if closing it fails. Retry closure before freeing its slot. |
 | Completion, cancellation or cleanup | Archive completed workers when safe. Close completed or canceled parents. Require independent local confirmation for deletion. |
 

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -114,9 +115,21 @@ func (b *boardRuntime) checkpoint(a *App, channel, cursor string) error {
 	return records.WriteFile(path, []byte(cursor+"\n"))
 }
 
-// SnapshotCursor is only for explicit tests/status; it never contacts Board.
-func (b *boardRuntime) SnapshotCursor(a *App, channel string) string {
-	return readTrim(filepath.Join(a.state, b.cursorFile(channel)))
+// Only a missing file means first use. A failed read must never reset
+// the replay point to the current end of the channel.
+func (b *boardRuntime) readCursor(a *App, channel string) (string, error) {
+	data, err := os.ReadFile(filepath.Join(a.state, b.cursorFile(channel)))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	cursor := strings.TrimSpace(string(data))
+	if cursor == "" {
+		return "", errors.New("empty Board checkpoint")
+	}
+	return cursor, nil
 }
 
 // Start begins one exact tail per configured channel. Repeated Rex reconnects
@@ -154,33 +167,33 @@ func (b *boardRuntime) follow(a *App, channel string) {
 		if ctx.Err() != nil {
 			return
 		}
-		cursor := b.SnapshotCursor(a, channel)
+		cursor, err := b.readCursor(a, channel)
 		var roots []board.Message
-		if cursor == "" {
-			cursor = initial
-		}
-		if route.Role == "lead" || cursor == "" {
-			var err error
+		if err == nil && (route.Role == "lead" || (cursor == "" && initial == "")) {
 			var latest string
 			if route.Role == "lead" {
 				roots, latest, err = b.client.Threads(ctx, channel)
 			} else {
 				latest, err = b.client.Cursor(ctx, channel)
 			}
-			if err != nil {
-				a.logf("Board %s: %v", channel, err)
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(5 * time.Second):
-				}
-				continue
+			if err == nil && cursor == "" && initial == "" {
+				initial = latest
 			}
-			if cursor == "" {
-				// Reconnect before the first successful event must replay from
-				// the original read, even when the first effect itself failed.
-				initial, cursor = latest, latest
+		}
+		if err == nil && cursor == "" {
+			// Save the baseline before a tail or snapshot can have effects.
+			// Retain it across write failures, even if newer roots appear.
+			cursor = initial
+			err = b.checkpoint(a, channel, cursor)
+		}
+		if err != nil {
+			a.logf("Board %s: %v", channel, err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(5 * time.Second):
 			}
+			continue
 		}
 
 		a.logf("Board %s: following saved cursor", channel)
@@ -409,7 +422,7 @@ func (w *watcher) processBoardMessage(channel string, e board.Event) error {
 			if t.Message.Channel != channel || t.Message.Deleted || t.Task.State != "blocked" || w.board.config.Role(t) != "decision" {
 				return nil
 			}
-			return w.notifyDecision(t, e.Message.ID)
+			return w.notifyParent(t, e.Message.ID, true)
 		}
 		return w.notifyReply(id, e.Message.ID)
 	}

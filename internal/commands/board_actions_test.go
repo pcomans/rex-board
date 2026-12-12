@@ -292,8 +292,8 @@ func TestInitialOrdinaryLeadThreadIsReconciled(t *testing.T) {
 		if in.event.Type != "message.posted" || in.event.Message == nil || in.event.Message.ID != "msg_before_watcher" || in.event.Cursor != "" {
 			t.Fatalf("initial event = %+v", in)
 		}
-		if cursor := b.SnapshotCursor(a, "talk"); cursor != "" {
-			t.Fatalf("ordinary snapshot advanced live cursor to %q", cursor)
+		if cursor := b.SnapshotCursor(a, "talk"); cursor != "newer-than-root" {
+			t.Fatalf("ordinary snapshot changed baseline cursor to %q", cursor)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatalf("ordinary root was lost: %s", logText(a))
@@ -507,7 +507,7 @@ func TestIdleOwnedClaimStillConsumesCapacity(t *testing.T) {
 	w, r := testBoardWatcher(t, &standIn{}, 1)
 	r.SetString("board_block", "pane")
 	w.views["s9"] = rex.View{Windows: []rex.Window{{ID: "w9", Layers: []rex.Layer{{Kind: "tiled", Blocks: []rex.Block{{ID: "pane"}}}}}}}
-	w.boardAgentStatus("s9", "pane", r, rex.Status{State: "idle"})
+	w.boardAgentStatus("s9", "pane", r, rex.Status{State: "idle", UpdatedAt: "2026-12-04T07:42:43.912006-08:00"})
 	if cur, _ := records.Read(r.File); cur.Str("board_running") != "false" {
 		t.Fatal("idle report was ignored")
 	}
@@ -715,4 +715,9 @@ func TestOwnedNoticeAtCapacityAfterArchivedRecord(t *testing.T) {
 	if reads != 1 || !ok || current.Str("board_pending_notice") != "true" {
 		t.Fatal("must check ownership even at capacity and retain notice on read failure")
 	}
+}
+
+func (b *boardRuntime) SnapshotCursor(a *App, channel string) string {
+	cursor, _ := b.readCursor(a, channel)
+	return cursor
 }

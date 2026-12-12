@@ -331,14 +331,41 @@ func TestResumeReadRetryAndFreshStart(t *testing.T) {
 	}
 }
 
-func TestReconnectTurnFreshness(t *testing.T) {
-	r := records.New("test")
+func TestBoardStatusOrderAcrossReconnect(t *testing.T) {
+	w, r := testBoardWatcher(t, &standIn{}, 1)
+	defer w.board.Stop()
+	clearLease(r)
+	r.SetString("board_role", "lead")
+	r.SetString("board_running", "true")
 	r.SetString("board_turn_at", "2026-12-12T15:28:53.122Z")
-	stale := rex.Status{State: "idle", UpdatedAt: "2026-12-12T15:28:53.121Z"}
-	fresh := rex.Status{State: "done", UpdatedAt: "2026-12-12T15:28:53.123Z"}
-	if turnFinished(r, []rex.Status{stale}) || turnFinished(r, []rex.Status{stale, fresh}) || !turnFinished(r, []rex.Status{fresh}) {
-		t.Fatal("unverified end of turn")
+	r.SetString("board_block", "main")
+	if err := r.Write(); err != nil {
+		t.Fatal(err)
 	}
+	view := rex.View{Windows: []rex.Window{{ID: "w9", Layers: []rex.Layer{{Kind: "tiled", Blocks: []rex.Block{{ID: "main"}}}}}}}
+	w.views["s9"] = view
+	report := func(state, stamp string, slots int) {
+		t.Helper()
+		w.boardAgentStatus("s9", "main", r, rex.Status{State: state, UpdatedAt: stamp})
+		if got := w.turnSlotsUsed(); got != slots {
+			t.Fatalf("%s at %q: slots=%d want %d", state, stamp, got, slots)
+		}
+	}
+	report("idle", "", 1)
+	report("done", "2026-12-12T15:28:53.121Z", 1)
+	report("idle", "2026-12-12T15:28:53.122Z", 1)
+	report("working", "2026-12-12T15:28:53.124Z", 1)
+	report("done", "2026-12-12T15:28:53.123Z", 1)
+	report("done", "2026-12-12T15:28:53.125Z", 0)
+	w = w.App.newWatcher()
+	w.views["s9"] = view
+	report("working", "2026-12-12T15:28:53.124Z", 0)
+	report("working", "2026-12-12T15:28:53.126Z", 1)
+	if err := records.Update(r.File, func(cur *records.Record) { cur.SetString("board_turn_at", "2026-12-12T15:28:53.130Z") }); err != nil {
+		t.Fatal(err)
+	}
+	report("done", "2026-12-12T15:28:53.129Z", 1)
+	report("idle", "2026-12-12T15:28:53.131Z", 0)
 }
 
 func TestWorkerNoticeAfterReconnect(t *testing.T) {
