@@ -93,7 +93,7 @@ Use an absolute HTTP or HTTPS Board URL and supply the scope when Vercel's nonin
 
 Leads, workers and reviewers share `default_agent`. A worker task's `agent` label can override that choice for the task. Run `rex config reload` after changing the connection. The watcher stops listening to removed channels. Removing the Board configuration or loading an invalid one stops all Board listeners. Setting `background = false` in `settings.lua` and reloading stops the watcher and subagent monitor.
 
-Each Board URL and team scope has its own cursors, Lead control folders and task bindings. When upgrading from an older version, rex-board preserves records without a Board identity. If a thread already has such a record, the watcher logs its path and skips the thread to avoid opening a duplicate or assigning the checkout to the wrong Board.
+Each Board URL and team scope has its own cursors, Lead control folders and task bindings. The watcher looks up a thread directly by its Board identity and root ID. Keep binding files under their original names. When upgrading from an older version, rex-board preserves records without a Board identity. If a thread already has such a record, the watcher logs its path and skips the thread to avoid opening a duplicate or assigning the checkout to the wrong Board.
 
 Task labels:
 

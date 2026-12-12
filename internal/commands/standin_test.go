@@ -70,7 +70,12 @@ func testApp(t *testing.T, s *standIn) *App {
 // workspace writes an active workspace's record.
 func workspace(t *testing.T, a *App, repo, name, sid, wid string) *records.Record {
 	t.Helper()
-	r := records.New(a.stateFile(repo, name))
+	return workspaceAt(t, a, repo, name, sid, wid, a.stateFile(repo, name))
+}
+
+func workspaceAt(t *testing.T, a *App, repo, name, sid, wid, file string) *records.Record {
+	t.Helper()
+	r := records.New(file)
 	r.SetString("name", name)
 	r.SetString("repo", repo)
 	r.SetString("path", a.ws+"/"+a.repoKey(repo)+"/"+name)

@@ -78,10 +78,14 @@ func (b *boardRuntime) Stop() {
 	b.wg.Wait()
 }
 
+func (w *watcher) bindingFile(id string) string {
+	return boardStateFile(w.state, w.board.identity+"\x00"+id)
+}
+
 // Records from before Board scoping do not prove which URL or team they
 // belong to. Preserve them and avoid duplicating work for the same root.
 func (w *watcher) newBinding(id string) (*records.Record, error) {
-	file := boardStateFile(w.state, w.board.identity+"\x00"+id)
+	file := w.bindingFile(id)
 	for _, path := range []string{file, boardStateFile(w.state, id)} {
 		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("cannot create a second binding for %s: verify existing record %s", id, path)
@@ -498,25 +502,21 @@ func (w *watcher) syncBoardBinding(t board.TaskView) error {
 	}); err != nil {
 		return err
 	}
-	current, _ := records.Read(r.File)
+	current, ok := records.Read(r.File)
+	if !ok {
+		return fmt.Errorf("cannot read updated binding for %s", t.ID())
+	}
 	w.relabel(current, false)
 	return nil
 }
 
 func (w *watcher) bindingByThread(id string) *records.Record {
-	if id == "" {
+	if id == "" || w.board == nil {
 		return nil
 	}
-	for _, r := range w.workspaces() {
-		if w.board != nil && w.board.routed(r) && (r.Str("board_thread") == id || r.Str("board_task_id") == id) {
-			return r
-		}
+	r, ok := records.Read(w.bindingFile(id))
+	if !ok || !w.board.routed(r) || r.Str("board_thread") != id {
+		return nil
 	}
-	return nil
-}
-
-func boardFailure(a *App, format string, args ...any) error {
-	err := fmt.Errorf(format, args...)
-	a.logf("%v", err)
-	return err
+	return r
 }

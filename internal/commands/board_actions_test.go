@@ -18,8 +18,13 @@ import (
 func testBoardWatcher(t *testing.T, s *standIn, max int) (*watcher, *records.Record) {
 	t.Helper()
 	a := testApp(t, s)
-	running := workspace(t, a, gitRepo(t), "running", "s9", "w9")
-	running.SetString("board_identity", boardIdentity(board.Config{URL: "https://example.invalid/api/board"}))
+	repo := gitRepo(t)
+	cfg := board.Config{URL: "https://example.invalid/api/board", MaxActive: max, LeaseSeconds: 300, RenewSeconds: 100, DefaultRepo: repo,
+		Routes: []board.Route{{Channel: "work", Role: "worker", Repo: repo}}}
+	a.board = newBoardRuntime(cfg)
+	w := a.newWatcher()
+	running := workspaceAt(t, a, repo, "running", "s9", "w9", w.bindingFile("msg_running"))
+	running.SetString("board_identity", w.board.identity)
 	running.SetString("board_channel", "work")
 	running.SetString("board_thread", "msg_running")
 	running.SetString("board_task_id", "msg_running")
@@ -36,9 +41,6 @@ func testBoardWatcher(t *testing.T, s *standIn, max int) (*watcher, *records.Rec
 	if _, st := a.addRepo(running.Str("repo")); st.Failed() {
 		t.Fatal(st.Msg)
 	}
-	cfg := board.Config{URL: "https://example.invalid/api/board", MaxActive: max, LeaseSeconds: 300, RenewSeconds: 100, DefaultRepo: running.Str("repo"),
-		Routes: []board.Route{{Channel: "work", Role: "worker", Repo: running.Str("repo")}}}
-	a.board = newBoardRuntime(cfg)
 	a.board.client.Run = func(_ context.Context, args ...string) ([]byte, error) {
 		if len(args) >= 2 && args[0] == "read" && args[1] == "msg_running" {
 			return []byte(`{"message":{"id":"msg_running","channel":"work","task":{"state":"claimed","epoch":1,"claim":{"actor":"claim-before-test","until":"2099-01-01T00:00:00Z"}}}}`), nil
@@ -49,7 +51,7 @@ func testBoardWatcher(t *testing.T, s *standIn, max int) (*watcher, *records.Rec
 		t.Fatalf("unexpected Board call with no free dispatch: %v", args)
 		return nil, nil
 	}
-	return a.newWatcher(), running
+	return w, running
 }
 
 func TestActiveTurnLimitDoesNotClaimAnotherTask(t *testing.T) {
@@ -352,7 +354,7 @@ func TestBlockedChildMarksParentPending(t *testing.T) {
 	if err := child.Write(); err != nil {
 		t.Fatal(err)
 	}
-	parent := workspace(t, w.App, gitRepo(t), "parent", "s-parent", "w-parent")
+	parent := workspaceAt(t, w.App, gitRepo(t), "parent", "s-parent", "w-parent", w.bindingFile("msg_parent"))
 	parent.SetString("board_identity", w.board.identity)
 	parent.SetString("board_channel", "work")
 	parent.SetString("board_thread", "msg_parent")
@@ -691,7 +693,7 @@ func TestOwnedNoticeAtCapacityAfterArchivedRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The archived workspace sorts before the idle claim holder.
-	prior := records.New(w.stateFile(worker.Str("repo"), "archived"))
+	prior := records.New(filepath.Join(w.state, "a--archived.json"))
 	prior.SetString("board_identity", worker.Str("board_identity"))
 	prior.SetString("board_channel", "work")
 	prior.SetString("board_thread", "msg_prior")
@@ -720,4 +722,26 @@ func TestOwnedNoticeAtCapacityAfterArchivedRecord(t *testing.T) {
 func (b *boardRuntime) SnapshotCursor(a *App, channel string) string {
 	cursor, _ := b.readCursor(a, channel)
 	return cursor
+}
+
+func TestThreadLookupUsesOnlyScopedBinding(t *testing.T) {
+	w, r := testBoardWatcher(t, &standIn{}, 1)
+	defer w.board.Stop()
+	id := r.Str("board_thread")
+	if got := w.bindingByThread(id); got == nil || got.File != r.File {
+		t.Fatal("missed current binding")
+	}
+	if err := os.Rename(r.File, filepath.Join(w.state, "other--copy.json")); err != nil {
+		t.Fatal(err)
+	}
+	if w.bindingByThread(id) != nil {
+		t.Fatal("adopted an unrelated workspace")
+	}
+	r.SetString("board_thread", "different")
+	if err := r.Write(); err != nil {
+		t.Fatal(err)
+	}
+	if w.bindingByThread(id) != nil {
+		t.Fatal("accepted mismatched root")
+	}
 }
