@@ -251,7 +251,7 @@ func TestLongWorkerTitleUsesBoundedOpaqueStateFilename(t *testing.T) {
 	task.Message.Channel = "work"
 	task.Message.Text = strings.Repeat("A very long Board task title ", 60)
 	task.Task.State = "ready"
-	if err := w.startOrResumeWorker(task); err != nil {
+	if err := w.processBoardTask(task); err != nil {
 		t.Fatal(err)
 	}
 	r := w.testBinding(t, task.ID())

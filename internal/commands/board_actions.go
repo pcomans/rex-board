@@ -110,9 +110,6 @@ func (w *watcher) ensureLead(channel, threadID, taskID string) error {
 	r.SetString("board_profile", w.nextProfile("lead"))
 	r.SetString("status", "pending")
 	r.SetString("created_at", epoch.Now())
-	if taskID == "" {
-		r.SetString("board_conversation", "true")
-	}
 	if err := r.Write(); err != nil {
 		return err
 	}
@@ -182,21 +179,25 @@ func (w *watcher) processWorkerTask(t board.TaskView) error {
 			err = w.fenceWorker(r)
 		}
 	case "ready":
-		if r != nil && r.Str("board_claim_actor") != "" {
+		if r != nil && hasLocalClaim(r) {
 			// The previous lease ended. Stop its tab before reclaiming.
 			if err := w.fenceWorker(r); err != nil {
 				return err
 			}
+			r, err = w.bindingByThread(t.ID())
+			if err != nil {
+				return err
+			}
 		}
 		if !cleanup {
-			err = w.startOrResumeWorker(t)
+			err = w.startOrResumeWorker(t, r)
 		}
 	case "claimed":
-		if r != nil && r.Str("board_claim_actor") != "" && !t.Task.HeldBy(leaseOwner(r)) {
-			return w.fenceWorker(r)
-		}
-		if r == nil || r.Str("board_claim_actor") == "" {
+		if r == nil || !hasLocalClaim(r) {
 			return nil
+		}
+		if !t.Task.HeldBy(leaseOwner(r)) {
+			return w.fenceWorker(r)
 		}
 		if cleanup {
 			return w.requestCleanup(r)
@@ -225,11 +226,7 @@ func (w *watcher) processWorkerTask(t board.TaskView) error {
 	return err
 }
 
-func (w *watcher) startOrResumeWorker(t board.TaskView) error {
-	r, err := w.bindingByThread(t.ID())
-	if err != nil {
-		return err
-	}
+func (w *watcher) startOrResumeWorker(t board.TaskView, r *records.Record) error {
 	// Explicit local deletion leaves a tombstone, not a broken checkout.
 	// Let the ready event checkpoint without recreating or claiming it.
 	if r != nil && r.Str("status") == "deleted" {

@@ -346,7 +346,7 @@ func (w *watcher) handleBoard(in boardInput) {
 	} else {
 		w.logf("Board event %s: %s", in.channel, in.event.Type)
 	}
-	if rt == nil || in.channel == "" {
+	if in.channel == "" {
 		return
 	}
 	var err error
@@ -480,7 +480,7 @@ func (w *watcher) processBoardTask(t board.TaskView) error {
 			if !hasLocalClaim(r) || t.Task.HeldBy(leaseOwner(r)) {
 				return nil
 			}
-			if err := w.syncBoardBinding(t); err != nil {
+			if err := w.syncBoardBinding(t, r); err != nil {
 				return err
 			}
 			if r.Str("board_role") == "lead" {
@@ -493,7 +493,7 @@ func (w *watcher) processBoardTask(t board.TaskView) error {
 	if role != "lead" && role != "worker" && role != "decision" {
 		return nil
 	}
-	if err := w.syncBoardBinding(t); err != nil {
+	if err := w.syncBoardBinding(t, r); err != nil {
 		return err
 	}
 	switch role {
@@ -506,15 +506,13 @@ func (w *watcher) processBoardTask(t board.TaskView) error {
 	}
 }
 
-func (w *watcher) syncBoardBinding(t board.TaskView) error {
-	r, err := w.bindingByThread(t.ID())
-	if err != nil {
-		return err
-	}
+func (w *watcher) syncBoardBinding(t board.TaskView, r *records.Record) error {
 	if r == nil {
 		return nil
 	}
+	var current *records.Record
 	if err := records.Update(r.File, func(r *records.Record) {
+		current = r
 		r.SetString("board_channel", t.Message.Channel)
 		r.SetString("board_task_id", t.ID())
 		r.SetString("board_task_state", t.Task.State)
@@ -528,10 +526,6 @@ func (w *watcher) syncBoardBinding(t board.TaskView) error {
 		}
 	}); err != nil {
 		return err
-	}
-	current, ok := records.Read(r.File)
-	if !ok {
-		return fmt.Errorf("cannot read updated binding for %s", t.ID())
 	}
 	w.relabel(current, false)
 	return nil

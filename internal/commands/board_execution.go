@@ -127,7 +127,7 @@ func (w *watcher) dispatchLead(r *records.Record) error {
 		return nil
 	}
 	if t.Task.State != "" {
-		if err := w.syncBoardBinding(t); err != nil {
+		if err := w.syncBoardBinding(t, r); err != nil {
 			return err
 		}
 	}
@@ -162,7 +162,7 @@ func (w *watcher) resumeAllowed(r *records.Record) (*records.Record, bool) {
 		return nil, false
 	}
 	if turn == acquireClaim && r.Str("board_role") == "lead" {
-		if err := w.syncBoardBinding(t); err != nil {
+		if err := w.syncBoardBinding(t, r); err != nil {
 			return nil, false
 		}
 		current, err := w.acquire(r, t)
