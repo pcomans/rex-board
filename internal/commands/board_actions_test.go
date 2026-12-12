@@ -40,6 +40,9 @@ func testBoardWatcher(t *testing.T, s *standIn, max int) (*watcher, *records.Rec
 		Routes: []board.Route{{Channel: "work", Role: "worker", Repo: running.Str("repo")}}}
 	a.board = newBoardRuntime(cfg)
 	a.board.client.Run = func(_ context.Context, args ...string) ([]byte, error) {
+		if len(args) >= 2 && args[0] == "read" && args[1] == "msg_running" {
+			return []byte(`{"message":{"id":"msg_running","channel":"work","task":{"state":"claimed","epoch":1,"claim":{"actor":"claim-before-test","until":"2099-01-01T00:00:00Z"}}}}`), nil
+		}
 		if len(args) >= 2 && args[0] == "tasks" && args[1] == "work" {
 			return []byte(`{"tasks":[],"cursor":"done"}`), nil
 		}
@@ -135,7 +138,10 @@ func TestClaimThenOpenKeepsIdentity(t *testing.T) {
 	if err := running.Write(); err != nil {
 		t.Fatal(err)
 	}
-	w.board.client.Run = func(_ context.Context, _ ...string) ([]byte, error) {
+	w.board.client.Run = func(_ context.Context, args ...string) ([]byte, error) {
+		if args[0] == "read" {
+			return []byte(`{"message":{"id":"msg_open","channel":"work","task":{"state":"claimed","epoch":1,"claim":{"actor":"owned-actor","until":"2099-01-01T00:00:00Z"}}}}`), nil
+		}
 		return []byte(`{"task":{"id":"msg_open","channel":"work","labels":{"board.task":"claimed"},"task":{"state":"claimed","epoch":1,"claim":{"actor":"owned-actor","until":"2099-01-01T00:00:00Z"}}},"claim":{"actor":"owned-actor","until":"2099-01-01T00:00:00Z"}}`), nil
 	}
 	w.rex = &rex.Rex{Run: func(_ bool, args ...string) ([]byte, bool) {
@@ -377,6 +383,13 @@ func TestLeadControlSessionPerExactChannel(t *testing.T) {
 	}})
 	defer a.board.Stop()
 	w := a.newWatcher()
+	a.board.client.Run = func(_ context.Context, args ...string) ([]byte, error) {
+		channel := "one/team"
+		if args[1] == "third" {
+			channel = "one-team"
+		}
+		return json.Marshal(board.TaskView{Message: board.Message{ID: args[1], Channel: channel}})
+	}
 	var labels []string
 	w.rex = &rex.Rex{Run: func(_ bool, args ...string) ([]byte, bool) {
 		switch args[0] {
@@ -433,6 +446,9 @@ func TestReviewReadyBeforeSourceCompletion(t *testing.T) {
 	w.board.client.Run = func(_ context.Context, args ...string) ([]byte, error) {
 		switch args[1] {
 		case "msg_review":
+			if claims > 0 {
+				return []byte(`{"message":{"id":"msg_review","channel":"work","labels":{"source_task":"msg_running"},"task":{"state":"claimed","epoch":1,"claim":{"actor":"owned-actor","until":"2099-01-01T00:00:00Z"}}}}`), nil
+			}
 			return []byte(review), nil
 		case "msg_running":
 			return []byte(`{"message":{"id":"msg_running","channel":"work","task":{"state":"completed"}}}`), nil

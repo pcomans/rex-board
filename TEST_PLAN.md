@@ -2,6 +2,16 @@
 
 Use [REQUIREMENTS.md](REQUIREMENTS.md) as the contract. Run every case on one recorded commit. A passing suite alone does not establish acceptance. Record results on the pull request, including the commit tested for each retest.
 
+Use the [execution map](BOARD_EXECUTION.md) to check each dispatch path. Repeat each ordering with a free slot and at capacity. Replay the last event after restarting the watcher.
+
+| Transition to exercise | Expected outcome |
+| --- | --- |
+| Ordinary root arrives before or after its task snapshot, or only the task is observed | Foreign, completed and canceled parents never launch. A ready integration claims once before launch. |
+| Stop before claim, lose its response or restart after saving ownership | No stranded pre-claim slot and no adoption from a listing. A recorded live claim retains its slot. |
+| Close a Lead tab, then promote and claim elsewhere before the next reply | Confirm absence twice. Keep the conversation and suppress the stale wake. |
+| Interrupt checkout or change the epoch while Git is busy | Reuse only a verified checkout, preserve edits and withhold launch after ownership changes. |
+| Miss an idle report, fail an ownership read or fail the fresh launch after a broken resume | Use a newer confirmed pane status. Retry a failed read and retain the fresh-start intent through failure. |
+
 ## Run protocol
 
 1. Record the commit, local changes, tool versions, existing Rex session count, and test resource baseline. Use macOS, a running Rex server, local Git, Go, the Vercel CLI, and an authenticated disposable Board scope for hosted tests. Never start a Rex server, install into a user's configuration or take focus.

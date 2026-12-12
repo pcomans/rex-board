@@ -308,8 +308,12 @@ func (w *watcher) handleBoard(in boardInput) {
 			w.processNextBoardTasks()
 			return
 		}
-		if r != nil && r.Str("board_role") == "lead" && r.Str("status") == "pending" {
-			if err := w.openQueuedLead(r); err != nil {
+		if r != nil && r.Str("status") == "active" && r.Str("board_need_prompt") == "true" {
+			w.retryResume(r)
+			return
+		}
+		if r != nil && r.Str("board_role") == "lead" {
+			if err := w.dispatchLead(r); err != nil {
 				w.logf("Board retry %s: %v", in.retryID, err)
 			}
 			return

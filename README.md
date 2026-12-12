@@ -111,7 +111,7 @@ Task labels:
 
 ### Intake and promotion
 
-Lead reads the whole original thread. If it only needs an answer, it replies as its own profile and remains available for follow-up. If it needs coding work, Lead creates small worker tasks first, with routing/parent labels, and promotes the original thread with its `needs` already installed. Parent completion requires the final integration check. The Lead is instructed to request missing evidence or arrange a follow-up and leave the parent open when verification fails. Board itself does not evaluate the proof.
+The dispatcher sets `BOARD_PROFILE` for each agent so the CLI uses the assigned identity automatically. Lead reads the whole original thread. If it only needs an answer, it replies as its own profile and remains available for follow-up. If it needs coding work, Lead creates small worker tasks first, with routing/parent labels, and promotes the original thread with its `needs` already installed. Parent completion requires the final integration check. The Lead is instructed to request missing evidence or arrange a follow-up and leave the parent open when verification fails. Board itself does not evaluate the proof.
 
 Leads can coordinate by replying in each other’s configured Board threads and using full @handles. A reply wakes the Lead for that thread. The dispatcher checks the full actor identity before suppressing a self-reply. If several decisions arrive during one turn, the next prompt includes each distinct decision thread. There is no global mention listener.
 
@@ -129,6 +129,8 @@ Worker failure leaves the checkout available for in-place reopen. Parent depende
 
 ### Capacity and resume
 
+The [execution and recovery map](BOARD_EXECUTION.md) describes how events, retries and restarts reach the same ownership checks. The watcher rereads a Lead thread before launching or waking it, including when an older discussion has become a task. A parent ready for integration needs a confirmed claim even on first sight. The watcher records the reservation together with the claim.
+
 There is one kernel-locked watcher/dispatcher per machine. Durable worktrees are unlimited; active execution is bounded. An idle conversation without a claim releases its slot. An agent holding a claim keeps its slot between turns. Queued replies to that agent do not need another free slot. Starting or restoring always requires capacity. Before starting a queued Lead, the dispatcher rereads the thread and skips tasks claimed elsewhere. Replayed Board events are idempotent through task/thread bindings.
 
 After reconnecting, the dispatcher pauses new claims if it cannot verify which managed panes are occupied. Failed startup listings retry from the saved replay point. A failed claim triggers a fresh read of that task after a delay.
@@ -137,7 +139,7 @@ Each owned claim renews independently of checkout and dispatch work. Board assig
 
 If renewal is ambiguous, rex-board checks ownership again. A different owner, a new epoch or an expired lease triggers closure of the managed tab. Editing the role label cannot prevent cancellation from reaching the original tab. If Rex cannot confirm closure, the old claim still occupies a slot and cannot receive work. A cleanup request cannot override this check. If a claim ends while Rex is opening a replacement tab, the watcher rejects the replacement, asks Rex to close only that tab and keeps the checkout. If closure fails, the watcher remembers that tab across restarts and retries until Rex confirms closure. The slot stays occupied in the meantime.
 
-Closing a worker tab keeps its checkout for recovery. Before resuming, the dispatcher verifies the repository, branch, worktree and claim. It ignores status reports from other panes and leaves an unrecognized foreground program alone when a reply arrives.
+Closing a Lead tab keeps its conversation available for a later authorized reply. Closing a worker tab keeps its checkout for recovery. After a slow checkout the watcher checks Board again before starting the agent. It reuses a verified interrupted checkout and leaves an uncertain one for inspection. Before resuming, the dispatcher verifies the repository, branch, worktree and claim. It ignores status reports from other panes and leaves an unrecognized foreground program alone when a reply arrives.
 
 ### Archive versus delete
 

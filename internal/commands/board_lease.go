@@ -242,10 +242,13 @@ func (a *App) publishManagedTab(before *records.Record, sid, wid string, resume 
 		cur.SetString("board_running", fmt.Sprint(!resume))
 		cur.SetString("board_reserved", fmt.Sprint(resume))
 		cur.SetString("board_need_prompt", fmt.Sprint(resume))
+		cur.SetNull("board_need_resume")
+		cur.SetNull("board_fresh")
 		if cur.Str("board_role") == "worker" {
 			cur.SetString("last_active", epoch.Now())
 		}
 		if !resume {
+			markTurnStarted(cur)
 			cur.SetNull("board_decision_notice")
 			cur.SetString("board_pending_notice", "false")
 		}

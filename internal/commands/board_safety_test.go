@@ -227,6 +227,11 @@ func TestOrdinaryResumeRejectsSwitchedBranch(t *testing.T) {
 func TestClaimFailureSchedulesAuthoritativeRetry(t *testing.T) {
 	w, r := testBoardWatcher(t, &standIn{}, 1)
 	defer w.board.Stop()
+	clearLease(r)
+	r.SetString("status", "pending")
+	if err := r.Write(); err != nil {
+		t.Fatal(err)
+	}
 	id := r.Str("board_task_id")
 	task := board.TaskView{Message: board.Message{ID: id, Channel: "work"}, Task: board.Task{State: "ready"}}
 	w.board.client.Run = func(_ context.Context, args ...string) ([]byte, error) {

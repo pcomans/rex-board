@@ -46,12 +46,11 @@ func (w *watcher) boardAgentStatus(sid, bid string, r *records.Record, s rex.Sta
 	delete(w.uncertain, r.File)
 	needPrompt := r.Str("board_need_prompt") == "true"
 	if s.State == "idle" && needPrompt {
-		if r.Str("board_role") == "worker" || r.Str("board_claim_actor") != "" {
-			task, err := w.board.client.Task(w.board.ctx, r.Str("board_task_id"))
-			if err != nil || !task.Task.HeldBy(leaseOwner(r)) {
-				return
-			}
+		current, allowed := w.resumeAllowed(r)
+		if !allowed {
+			return
 		}
+		r = current
 		if err := w.verifyDelivery(r); err != nil {
 			w.logf("Board delivery: %v", err)
 			return
@@ -62,7 +61,7 @@ func (w *watcher) boardAgentStatus(sid, bid string, r *records.Record, s rex.Sta
 		}
 		if err := records.Update(r.File, func(r *records.Record) {
 			r.SetString("board_need_prompt", "false")
-			r.SetString("board_running", "true")
+			markTurnStarted(r)
 			r.SetString("board_reserved", "false")
 			r.SetString("board_pending_notice", "false")
 			r.SetNull("board_decision_notice")
@@ -74,7 +73,7 @@ func (w *watcher) boardAgentStatus(sid, bid string, r *records.Record, s rex.Sta
 	switch s.State {
 	case "working":
 		_ = records.Update(r.File, func(r *records.Record) {
-			r.SetString("board_running", "true")
+			markTurnStarted(r)
 			r.SetString("board_reserved", "false")
 		})
 	case "idle", "done":
@@ -112,7 +111,7 @@ func (w *watcher) processNextBoardTasks() {
 		// openLead checks capacity for a new turn. Keep scanning even at
 		// capacity, since a later notice can use its owner's existing slot.
 		if r.Str("status") == "pending" && r.Str("board_role") == "lead" {
-			if err := w.openQueuedLead(r); err != nil {
+			if err := w.dispatchLead(r); err != nil {
 				w.logf("%s: %v", r.Str("name"), err)
 			}
 		}
@@ -136,5 +135,37 @@ func (w *watcher) processNextBoardTasks() {
 				}
 			}
 		}
+	}
+}
+
+// A Board read may fail after the only idle event. Recheck the exact
+// managed pane instead of inferring readiness from the reservation.
+func (w *watcher) retryResume(r *records.Record) {
+	sid := r.Str("session_id")
+	w.readView(sid)
+	win, ok := w.window(sid, r.Str("window_id"))
+	blocks := managedBlocks(r, win)
+	if !ok || len(blocks) != 1 {
+		return
+	}
+	name, known := w.foregroundAgent(sid, blocks)
+	if !known {
+		return
+	}
+	if name == "" && len(win.Blocks()) == 1 {
+		current, allowed := w.resumeAllowed(r)
+		if allowed {
+			if err := w.restartManagedBinding(current); err != nil {
+				w.logf("Board resume %s: %v", r.Str("name"), err)
+			}
+		}
+		return
+	}
+	if name != r.Str("agent") {
+		return
+	}
+	states, ok := w.rex.ProgramStatus(sid, blocks[0])
+	if ok && len(states) == 1 && states[0].State == "idle" {
+		w.boardAgentStatus(sid, blocks[0], r, states[0])
 	}
 }

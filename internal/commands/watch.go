@@ -218,6 +218,7 @@ func (w *watcher) follow(events <-chan rex.Event, files <-chan []string) {
 			if w.stopping {
 				return
 			}
+			w.resync()
 			connect()
 		case in := <-boardFeed:
 			w.handleBoard(in)
@@ -376,6 +377,25 @@ func (w *watcher) workspaceOfBlock(sid, bid string) *records.Record {
 // agent's state as Rex holds it now.
 func (w *watcher) resync() {
 	w.uncertain = make(map[string]bool)
+	if w.board != nil {
+		for _, r := range w.workspaces() {
+			if !w.board.routed(r) {
+				continue
+			}
+			if orphanReservation(r) {
+				if err := records.Update(r.File, func(cur *records.Record) {
+					if orphanReservation(cur) {
+						cur.SetString("board_reserved", "false")
+					}
+				}); err != nil {
+					w.logf("Board reservation: %v", err)
+				}
+			}
+			if r.Str("board_pending_notice") == "true" || (r.Str("status") == "active" && r.Str("board_need_prompt") == "true") {
+				w.board.retryTask(r.Str("board_channel"), r.Str("board_thread"))
+			}
+		}
+	}
 	for _, r := range w.activeCached() {
 		sid := r.Str("session_id")
 		win, ok := w.window(sid, r.Str("window_id"))
@@ -385,10 +405,25 @@ func (w *watcher) resync() {
 		if w.board == nil || !w.board.routed(r) {
 			continue
 		}
-		name, known := w.foregroundAgent(sid, managedBlocks(r, win))
+		blocks := managedBlocks(r, win)
+		name, known := w.foregroundAgent(sid, blocks)
 		if !known || (name != "" && name != r.Str("agent")) {
 			w.uncertain[r.File] = true
 			continue
+		}
+		if r.Str("board_need_prompt") == "true" {
+			continue
+		}
+		if name != "" && r.Str("board_running") == "true" && len(blocks) == 1 {
+			states, ok := w.rex.ProgramStatus(sid, blocks[0])
+			if ok && turnFinished(r, states) {
+				_ = records.Update(r.File, func(cur *records.Record) {
+					if cur.Str("window_id") == r.Str("window_id") && turnFinished(cur, states) {
+						cur.SetString("board_running", "false")
+						cur.SetString("board_reserved", "false")
+					}
+				})
+			}
 		}
 		if name == "" && (r.Str("board_running") == "true" || r.Str("board_reserved") == "true") {
 			_ = records.Update(r.File, func(r *records.Record) {

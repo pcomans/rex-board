@@ -284,6 +284,9 @@ func (a *App) restore(args []string, freshPrompt string) Status {
 	if status != "archived" && status != "closed" {
 		return refuse("'%s' is open already", wsName)
 	}
+	if r.Str("board_thread") != "" && (r.Str("board_role") != "worker" || !validWorkerLease(r) || len(a.agentEnv) == 0) {
+		return refuse("Board workspaces resume through the dispatcher")
+	}
 	if status == "closed" && isDir(dir) {
 		// its worktree is still there, unsaved work and all
 	} else {
@@ -315,7 +318,7 @@ func (a *App) restore(args []string, freshPrompt string) Status {
 		}
 		command = append(command, freshPrompt)
 	}
-	if r.Str("board_role") == "worker" && (!a.boundCheckout(r) || !validWorkerLease(r)) {
+	if r.Str("board_role") == "worker" && (!a.boundCheckout(r) || a.verifyWorkerLaunch(r) != nil) {
 		return refuse("cannot verify the retained checkout or worker lease")
 	}
 	cmd := a.managedCommand(command)

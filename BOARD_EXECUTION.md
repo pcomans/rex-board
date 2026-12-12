@@ -1,0 +1,53 @@
+# Board execution and recovery
+
+Board owns task state. Rex reports tabs and processes. A local binding records which conversation and checkout belong to a thread. The watcher serializes dispatch, while each claim has an independent expiry timer.
+
+## Invariants
+
+1. A root ID belongs to one Board connection and one exact configured channel. Routing labels select new work. A role edit cannot transfer a running conversation or suppress cancellation.
+2. Read the current root before starting or waking a Lead. An ordinary conversation can become a task between two reads. A ready integration requires a claim even when the watcher has never seen the parent.
+3. Workers require a live claim for every launch and delivery. Match the full actor, epoch and unexpired lease. A claim seen only in a Board listing confers no local authority.
+4. A claimed agent occupies one slot even while idle. A discussion occupies one while running or awaiting a resume prompt. A rejected tab retains capacity until closure is confirmed. Unknown occupancy pauses new dispatch.
+5. A closed tab does not settle a task. Retain the checkout, branch and conversation. Unverified checkouts stay untouched. A locally deleted checkout stays deleted.
+6. A task transition can stop execution even when no new turn is allowed. Only a successful event handler advances the channel cursor. A retry targets the original thread. A failed effect prevents later events from skipping its cursor.
+
+## Entry points
+
+| Input | Decision and effect |
+| --- | --- |
+| Startup, Rex reconnect or settings reload | Reconcile reservations with the exact managed pane. Keep uncertain capacity. Recover pending prompts and persisted rollback attempts. Start lease supervision for recorded claims. |
+| Initial thread listing, task snapshot, tail event or cursor replay | Route by exact channel and root. Recheck local claims against Board before applying queued snapshots. A stale discussion cannot authorize work. |
+| Original Lead post, queued Lead, capacity change or retry | Read the root through `dispatchLead`. Admit a discussion, claim an integration, use the current claim or wait. Replaying an open root alone cannot start another turn. |
+| Reply, decision or failed child | Store the notice. Wake only the responsible conversation when eligible. A busy agent reads pending replies on its next turn. |
+| Worker ready or claim retry | Validate checkout and review prerequisites. Use the shared claim operation. Check ownership again after checkout and before opening Rex. |
+| Managed pane idle or failed resume | Recheck current ownership. Deliver a pending prompt to the verified agent or start fresh in a verified checkout after the old process exited. A read failure retries the exact pane and thread. |
+| Agent exit, renewed lease, expiry or reassignment | Agent exit stops renewal. Compare actor, epoch and deadline under the record lock. Close only the affected tab on loss. A prior timer cannot close a replacement. |
+| Manual close or rejected launch | Confirm absence before marking closed. Preserve the exact IDs of a rejected tab if closing it fails. Retry closure before freeing its slot. |
+| Completion, cancellation or cleanup | Archive completed workers when safe. Close completed or canceled parents. Require independent local confirmation for deletion. |
+
+## Task transitions
+
+| Current root | Lead | Worker |
+| --- | --- | --- |
+| Ordinary | Discuss on intake or notice | Ignore |
+| Ready, no dependencies and never claimed | Plan | Claim exact ID |
+| Ready after dependencies or a previous claim | Claim for integration | Claim exact ID |
+| Waiting, blocked or failed | Coordinate when needed | Stop and retain checkout |
+| Claimed here | Use the existing slot with matching proof | Use the existing slot with matching proof |
+| Claimed elsewhere or different epoch | No delivery, stop prior execution | No delivery, stop prior execution |
+| Completed or canceled | Close | Archive on completion, retain on cancellation |
+| Unknown, deleted or unrouted | No launch | No launch |
+
+## Interruption boundaries
+
+The event loop cannot issue a second claim during a synchronous claim call. The watcher saves the reservation with its confirmed actor and epoch. If interrupted before saving, it treats the remote claim as foreign until the task becomes ready. Older inactive reservations without claims, prompts or pending closure can be cleared during reconciliation.
+
+A verified checkout is recorded before opening Rex. A retry checks its repository, path, branch, process use and review commit. A crash before verification leaves the directory for inspection. Board and Rex have no shared transaction. There is still a gap if Rex starts a process and the watcher dies before receiving or saving its tab ID. A successful prompt send and its local acknowledgement are also separate operations.
+
+## Board contract
+
+The [task documentation](https://github.com/vercel/board/blob/main/packages/board/docs/01-board/11-tasks.md) describes promotion, dependency readiness and claim expiry. A failed or canceled child leaves dependents waiting. The [CLI reference](https://github.com/vercel/board/blob/main/packages/board/docs/04-reference/01-cli.md) distinguishes the channel cursor for tail replay from task pagination.
+
+The [CLI claim store](https://github.com/vercel/board/blob/main/packages/board/src/cli/claims.ts) keeps proof by Board, task and profile. The [server](https://github.com/vercel/board/blob/main/packages/board/src/server/tasks.ts) checks epoch, token and expiry on claim writes. The watcher never copies the token. Another local process using the same profile can replace the stored proof between a read and a write. The watcher checks the renewal response too. This cannot make two CLI calls atomic.
+
+The wire adapter follows the installed CLI and hosted responses. Treat IDs as opaque even when upstream examples show numbers.

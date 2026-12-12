@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/pcomans/rex-board/internal/agents"
 	"github.com/pcomans/rex-board/internal/board"
@@ -97,13 +96,6 @@ func (w *watcher) turnSlotsUsed() int {
 	return n
 }
 
-func (w *watcher) reserveTurn(r *records.Record) error {
-	if r.Str("board_running") == "true" || r.Str("board_reserved") == "true" {
-		return nil
-	}
-	return records.Update(r.File, func(r *records.Record) { r.SetString("board_reserved", "true") })
-}
-
 func (w *watcher) setAgentEnvironment(r *records.Record) {
 	w.agentEnv = []string{"BOARD_URL=" + w.board.config.URL, "BOARD_PROFILE=" + r.Str("board_profile"), "BOARD_TASK=" + r.Str("board_task_id")}
 	if r.Str("agent") == "fx" && w.fx != "" {
@@ -119,7 +111,7 @@ func (w *watcher) restoreAgentEnvironment(old []string) { w.agentEnv = old }
 func (w *watcher) ensureLead(channel, threadID, taskID string) error {
 	if r := w.bindingByThread(threadID); r != nil {
 		if r.Str("status") == "pending" && r.Str("board_role") == "lead" {
-			return w.openQueuedLead(r)
+			return w.dispatchLead(r)
 		}
 		return nil // replayed root events don't create duplicate turns
 	}
@@ -155,37 +147,7 @@ func (w *watcher) ensureLead(channel, threadID, taskID string) error {
 	if err := r.Write(); err != nil {
 		return err
 	}
-	return w.openLead(r, false)
-}
-
-// A queued discussion can become a task while all slots are occupied.
-// Re-read the root even if the promotion event is still waiting in the tail.
-func (w *watcher) openQueuedLead(r *records.Record) error {
-	if rollbackPending(r) || (!holdsBoardSlot(r) && w.turnSlotsUsed() >= w.board.config.MaxActive) {
-		return nil
-	}
-	t, err := w.board.client.Thread(w.board.ctx, r.Str("board_thread"))
-	if err != nil {
-		w.board.retryTask(r.Str("board_channel"), r.Str("board_thread"))
-		return err
-	}
-	if t.Message.Deleted || t.Message.Channel != r.Str("board_channel") || w.board.config.Role(t) != "lead" {
-		return nil
-	}
-	if t.Task.State != "" {
-		if board.Mark(t.Task.State) == "" || ((t.Task.State == "claimed" || hasLocalClaim(r)) && !t.Task.HeldBy(leaseOwner(r))) {
-			return nil
-		}
-		if terminalTaskState(t.Task.State) || integrationReady(t) {
-			return w.processBoardTask(t)
-		}
-		if err := w.syncBoardBinding(t); err != nil {
-			return err
-		}
-	} else if r.Str("board_task_id") != "" {
-		return nil
-	}
-	return w.openLead(r, false)
+	return w.dispatchLead(r)
 }
 
 func (w *watcher) openLead(r *records.Record, resume bool) error {
@@ -275,6 +237,12 @@ func (w *watcher) processWorkerTask(t board.TaskView) error {
 		if r.Str("status") == "pending" {
 			return w.openWorker(r)
 		}
+		if r.Str("board_reserved") == "true" && r.Str("status") != "active" {
+			return w.openWorker(r)
+		}
+		if r.Str("board_pending_notice") == "true" && r.Str("status") == "active" && r.Str("board_need_prompt") != "true" && r.Str("board_running") != "true" {
+			return w.notifyBoardConversation(t.ID())
+		}
 		if r.Str("board_need_resume") == "true" {
 			if err := w.notifyExistingBinding(r); err != nil {
 				return err
@@ -335,8 +303,13 @@ func (w *watcher) startOrResumeWorker(t board.TaskView) error {
 		r.SetString("status", "pending")
 		r.SetString("created_at", epoch.Now())
 	}
+	if r.Str("status") == "pending" && exists(r.Str("path")) && !w.preparedCheckout(r) {
+		w.logf("Board %s: interrupted checkout cannot be verified, left untouched", r.Str("name"))
+		return nil
+	}
 	if r.Str("status") != "pending" && r.Str("status") != "archived" && !w.boundCheckout(r) {
-		return fmt.Errorf("cannot verify retained checkout")
+		w.logf("Board %s: cannot verify retained checkout", r.Str("name"))
+		return nil
 	}
 	if r.Str("status") == "pending" {
 		sourceID := t.Label("source_task")
@@ -360,29 +333,15 @@ func (w *watcher) startOrResumeWorker(t board.TaskView) error {
 			return err
 		}
 	}
-	if w.turnSlotsUsed() >= w.board.config.MaxActive {
-		return nil
-	}
-	if err := w.reserveTurn(r); err != nil {
-		return err
-	}
 	return w.claimAndStart(r, t)
 }
 
 func (w *watcher) claimAndStart(r *records.Record, t board.TaskView) error {
-	profile := r.Str("board_profile")
-	if profile == "" {
-		return fmt.Errorf("Board task %s has no worker profile", t.ID())
-	}
-	claimed, err := w.board.client.Claim(w.board.ctx, t.ID(), profile, time.Duration(w.board.config.LeaseSeconds)*time.Second)
-	if err != nil {
-		return w.claimFailed(r, t, err)
-	}
-	if err := w.recordClaim(r, claimed); err != nil {
+	cur, err := w.acquire(r, t)
+	if err != nil || cur == nil {
 		return err
 	}
-	w.logf("Board claim %s: opening %s with %s", t.ID(), r.Str("name"), r.Str("agent"))
-	return w.openWorker(r)
+	return w.openWorker(cur)
 }
 
 func (w *watcher) openWorker(r *records.Record) error {
@@ -394,6 +353,19 @@ func (w *watcher) openWorker(r *records.Record) error {
 	old := w.agentEnv
 	w.setAgentEnvironment(r)
 	defer w.restoreAgentEnvironment(old)
+	if r.Str("status") == "pending" && exists(r.Str("path")) {
+		if !w.preparedCheckout(r) {
+			w.logf("Board %s: interrupted checkout cannot be verified, left untouched", r.Str("name"))
+			return nil
+		}
+		if err := records.Update(r.File, func(cur *records.Record) {
+			cur.SetString("status", "closed")
+			cur.SetString("board_fresh", "true")
+		}); err != nil {
+			return err
+		}
+		return w.openWorker(r)
+	}
 	if r.Str("status") == "pending" {
 		base, ok := git.DefaultBranch(r.Str("repo"))
 		if !ok {
@@ -432,33 +404,14 @@ func (w *watcher) processLeadTask(t board.TaskView) error {
 	if t.Task.State == "completed" || t.Task.State == "canceled" {
 		return w.closeLead(r)
 	}
-	if t.Task.HeldBy(leaseOwner(r)) && r.Str("board_pending_notice") == "true" && r.Str("board_reserved") == "true" {
-		return w.notifyHeldBinding(r, true)
-	}
 	if t.Task.State == "claimed" && !t.Task.HeldBy(leaseOwner(r)) {
-		if r.Str("board_claim_actor") != "" {
+		if hasLocalClaim(r) || (r.Str("board_need_prompt") == "true" && t.Task.Claim != nil && t.Task.Claim.Actor != "") {
 			return w.closeLead(r)
 		}
 		return nil
 	}
-	// A ready parent is claimed only for its post-dependency integration check.
-	// Initial planning/ordinary conversation deliberately uses no worker claim.
-	if integrationReady(t) && !holdsBoardSlot(r) && w.turnSlotsUsed() < w.board.config.MaxActive {
-		if err := w.reserveTurn(r); err != nil {
-			return err
-		}
-		claimed, err := w.board.client.Claim(w.board.ctx, t.ID(), r.Str("board_profile"), time.Duration(w.board.config.LeaseSeconds)*time.Second)
-		if err != nil {
-			return w.claimFailed(r, t, err)
-		}
-		if err := w.recordClaim(r, claimed); err != nil {
-			return err
-		}
-		current, ok := records.Read(r.File)
-		if !ok {
-			return fmt.Errorf("missing claimed Lead binding")
-		}
-		return w.notifyHeldBinding(current, true)
+	if integrationReady(t) || r.Str("status") == "pending" || (t.Task.HeldBy(leaseOwner(r)) && r.Str("board_pending_notice") == "true") {
+		return w.dispatchLead(r)
 	}
 	return nil
 }
@@ -487,26 +440,30 @@ func (w *watcher) notifyBoardConversation(id string) error {
 	if r == nil || !w.board.routed(r) || r.Str("status") == "deleted" || terminalTaskState(r.Str("board_task_state")) {
 		return nil
 	}
-	if err := records.Update(r.File, func(r *records.Record) { r.SetString("board_pending_notice", "true") }); err != nil {
-		return err
-	}
-	if rollbackPending(r) || (r.Str("board_role") == "lead" && !hasLocalClaim(r) && r.Str("board_task_state") == "claimed") {
-		return nil
-	}
-	if r.Str("board_role") == "worker" || r.Str("board_claim_actor") != "" {
-		t, err := w.board.client.Task(w.board.ctx, id)
-		if err != nil {
+	if r.Str("board_pending_notice") != "true" {
+		if err := records.Update(r.File, func(cur *records.Record) { cur.SetString("board_pending_notice", "true") }); err != nil {
 			return err
 		}
-		if !t.Task.HeldBy(leaseOwner(r)) {
-			if parent := w.bindingByThread(r.Str("board_parent")); r.Str("board_role") == "worker" && parent != nil && parent.Str("board_role") == "lead" {
-				if err := w.notifyBoardConversation(parent.Str("board_thread")); err != nil {
-					return err
-				}
-				return records.Update(r.File, func(r *records.Record) { r.SetString("board_pending_notice", "false") })
+		r.SetString("board_pending_notice", "true")
+	}
+	if rollbackPending(r) {
+		return nil
+	}
+	if r.Str("board_role") == "lead" {
+		return w.dispatchLead(r)
+	}
+	_, turn, err := w.board.currentExecution(r)
+	if err != nil {
+		return err
+	}
+	if turn != ownedTurn {
+		if parent := w.bindingByThread(r.Str("board_parent")); r.Str("board_role") == "worker" && parent != nil && parent.Str("board_role") == "lead" {
+			if err := w.notifyBoardConversation(parent.Str("board_thread")); err != nil {
+				return err
 			}
-			return nil // fenced until a ready transition and fresh claim
+			return records.Update(r.File, func(r *records.Record) { r.SetString("board_pending_notice", "false") })
 		}
+		return nil // fenced until a ready transition and fresh claim
 	}
 	return w.notifyExistingBinding(r)
 }
@@ -550,19 +507,11 @@ func (w *watcher) notifyHeldBinding(r *records.Record, held bool) error {
 	if err := w.verifyDelivery(r); err != nil {
 		return err
 	}
-	if err := w.reserveTurn(r); err != nil {
-		return err
-	}
 	if !w.rex.Send(r.Str("session_id"), blocks[0], boardWakePrompt(r)+"\r") {
-		if !held {
-			if err := records.Update(r.File, func(r *records.Record) { r.SetString("board_reserved", "false") }); err != nil {
-				return err
-			}
-		}
 		return fmt.Errorf("managed pane did not accept the Board prompt")
 	}
 	return records.Update(r.File, func(r *records.Record) {
-		r.SetString("board_running", "true")
+		markTurnStarted(r)
 		r.SetString("board_reserved", "false")
 		r.SetString("board_pending_notice", "false")
 		r.SetNull("board_decision_notice")
@@ -571,10 +520,7 @@ func (w *watcher) notifyHeldBinding(r *records.Record, held bool) error {
 
 func (w *watcher) resumeManagedBinding(r *records.Record) error {
 	if r.Str("status") == "pending" {
-		if r.Str("board_role") == "lead" {
-			return w.openQueuedLead(r)
-		}
-		return fmt.Errorf("worker is pending but has no claimed startup")
+		return nil // Pending launches are driven by authoritative task or root dispatch.
 	}
 	return w.restartManagedBinding(r)
 }
@@ -582,7 +528,7 @@ func (w *watcher) resumeManagedBinding(r *records.Record) error {
 func (w *watcher) restartManagedBinding(r *records.Record) error {
 	// A verified exit before the resume prompt was delivered means the
 	// preferred conversation failed to start. Do not loop on the same ID.
-	fresh := r.Str("board_need_prompt") == "true" && r.Str("status") == "active"
+	fresh := r.Str("board_fresh") == "true" || r.Str("board_need_prompt") == "true"
 	if r.Str("board_role") == "worker" && (!validWorkerLease(r) || (r.Str("status") != "archived" && !w.boundCheckout(r))) {
 		return fmt.Errorf("cannot verify the retained worker checkout")
 	}
@@ -592,6 +538,13 @@ func (w *watcher) restartManagedBinding(r *records.Record) error {
 		}
 		if err := records.Update(r.File, func(r *records.Record) {
 			r.SetString("status", "closed")
+			r.SetNull("board_need_prompt")
+			r.SetNull("board_block")
+			r.SetString("board_pending_notice", "true")
+			r.SetString("board_need_resume", "true")
+			if fresh {
+				r.SetString("board_fresh", "true")
+			}
 			r.SetString("board_running", "false")
 			r.SetString("board_reserved", "false")
 		}); err != nil {
@@ -599,7 +552,11 @@ func (w *watcher) restartManagedBinding(r *records.Record) error {
 		}
 	}
 	if r.Str("board_role") == "lead" {
-		return w.openLead(r, !fresh)
+		err := w.openLead(r, !fresh)
+		if err != nil {
+			w.board.retryTask(r.Str("board_channel"), r.Str("board_thread"))
+		}
+		return err
 	}
 	if !holdsBoardSlot(r) && w.turnSlotsUsed() >= w.board.config.MaxActive {
 		return nil
@@ -612,6 +569,7 @@ func (w *watcher) restartManagedBinding(r *records.Record) error {
 		prompt = workerPrompt(r.Str("board_task_id"))
 	}
 	if st := w.restore([]string{id(r)}, prompt); st.Failed() {
+		w.board.retryTask(r.Str("board_channel"), r.Str("board_thread"))
 		return fmt.Errorf("resume worker: %s", st.Msg)
 	}
 	if !fresh {
@@ -745,23 +703,6 @@ func (w *watcher) checkResumes() {
 		if r.Str("board_need_prompt") != "true" || !w.board.routed(r) {
 			continue
 		}
-		view, ok := w.rex.SessionView(r.Str("session_id"))
-		if !ok {
-			continue
-		}
-		window, _ := rexWindow(view, r.Str("window_id"))
-		name, known := w.foregroundAgent(r.Str("session_id"), managedBlocks(r, window))
-		if !known || name != "" || len(window.Blocks()) != 1 {
-			continue
-		}
-		if r.Str("board_role") == "worker" || r.Str("board_claim_actor") != "" {
-			task, err := w.board.client.Task(w.board.ctx, r.Str("board_task_id"))
-			if err != nil || !task.Task.HeldBy(leaseOwner(r)) {
-				continue
-			}
-		}
-		if err := w.restartManagedBinding(r); err != nil {
-			w.logf("Board resume %s: %v", r.Str("name"), err)
-		}
+		w.retryResume(r)
 	}
 }

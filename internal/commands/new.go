@@ -284,16 +284,24 @@ func (a *App) createBranchWorkspace(repo, branch, base, agentChoice, pr, prompt 
 			if !ok || !owned || owner != repo || actual != branch || git.Holder(repo, branch) != dir || (sourceRef != "" && head != sourceRef) {
 				return refuse("cannot verify the new task checkout")
 			}
-			if sourceRef != "" && madeBranch {
-				if err := records.Update(sf, func(cur *records.Record) { cur.SetString("board_review_created", branch) }); err != nil {
-					return failure(err)
+			// Checkpoint the verified checkout before opening Rex. If the
+			// watcher exits, a retry can prove which worktree it created.
+			if err := records.Update(sf, func(cur *records.Record) {
+				cur.SetString("branch", branch)
+				cur.SetString("base", base)
+				if sourceRef != "" && madeBranch {
+					cur.SetString("board_review_created", branch)
 				}
-			}
-			if pendingBoard.Str("board_role") == "worker" && !validWorkerLease(pendingBoard) {
-				return refuse("worker lease expired during checkout")
+			}); err != nil {
+				return failure(err)
 			}
 		}
 		a.startSpare(repo)
+		if pendingBoard != nil && pendingBoard.Str("board_role") == "worker" {
+			if err := a.verifyWorkerLaunch(pendingBoard); err != nil {
+				return refuse("cannot verify worker after checkout: %v", err)
+			}
+		}
 		if sid, wid, opened = a.openWorkspace(repo, name, dir, start); !opened {
 			return refuse("couldn't open a Rex tab")
 		}
@@ -330,7 +338,7 @@ func (a *App) createBranchWorkspace(repo, branch, base, agentChoice, pr, prompt 
 					return
 				}
 				publish(cur)
-				cur.SetString("board_running", "true")
+				markTurnStarted(cur)
 				cur.SetString("board_reserved", "false")
 				cur.SetString("board_pending_notice", "false")
 				published = true
