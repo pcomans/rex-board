@@ -29,8 +29,15 @@ For review, pair `--label source_task=IMPLEMENTATION_ID` with `--needs IMPLEMENT
 
 Each agent completes its own child with evidence under its inherited Board profile. The last dependency makes the parent ready. The Lead verifies the integrated result and closes the parent. A failed review leaves the goal open.
 
+## When the agent cannot read Board
+
+The watcher and the agent run in different environments. A healthy watcher can deliver a thread ID while the agent cannot read it. Check the assigned tab with `rex capture`. Try `vercel board read THREAD_ID --json` there with the inherited profile. A connector may use a different identity. Its 403 says nothing about the CLI credential.
+
+If the CLI reports an unreachable API, check sandbox network access before changing credentials. When the owner wants Codex auto mode, use `codex --approve-for-me`, `codex resume --approve-for-me {id}` and `codex resume --approve-for-me --last` in the corresponding agent command fields. This keeps the workspace sandbox and routes permission requests to automatic review. A reviewer setting alone cannot enable requests that the launch policy forbids.
+
+After a configuration change, reload Rex and verify the agent actually read the thread. Existing conversations retain their agent when the default changes. On resume, a prompt visible in the composer may still be waiting for Enter.
+
 ## When progress stops
 
 - Check the exact route in `rex-board status` and confirm the channel exists. The Lead works in a control folder, so verify it can find the project's instructions.
-- Inspect the assigned tab with `rex capture` before restarting. An idle-looking agent may be waiting for permission to read its own thread.
 - The same profile can reclaim a task under a new epoch. Before a push, verify the original actor, epoch and expiry after slow reads. If the push response is ambiguous, check remote ancestry before retrying.
