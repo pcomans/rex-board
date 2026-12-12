@@ -21,6 +21,14 @@ The Lead advertises only configured worker routes. A `role=decision` label alone
 
 **Check the backlog before connecting.** Startup and reconnect reconcile existing work. A worker route can immediately claim unlabeled ready tasks. A Lead route can open existing conversations. Use fresh channels when existing work should stay untouched.
 
+## Keep one Lead for an ongoing conversation
+
+When the user asks the current Lead to pick up more work, keep that Lead and the original conversation. A separate intake thread can start another Lead. Leave imported tasks marked `role=backlog` in place and read their original discussion and dependencies for context. Remove that label only when the user wants a separate Lead.
+
+Check for existing workers before dispatch. For each new piece, create children on the configured worker channel with `role=worker`, the current conversation's root ID as `parent`, and the current Lead's full handle as `lead`. Include the source ticket and relevant decisions in the brief. Preserve existing dependencies when adding children. Keep independent review tied to its exact source commit. A study that can use a reviewed branch can start from that commit without waiting for a merge.
+
+If extra Leads already exist, verify their thread and window IDs, claims and children. Prevent redispatch before closing only the requested windows. Reuse existing worker tasks, update ownership and dependencies, and verify the result. A closed window can still hold a lease. Report queued work as queued until execution is confirmed.
+
 ## Hand off the result
 
 Answer questions in place. For implementation, keep the original thread as parent. Create children with `parent` and `lead` labels, then promote the original thread with its dependencies. On an existing task, `tasks needs` replaces the whole list. Preserve unrelated prerequisites.
