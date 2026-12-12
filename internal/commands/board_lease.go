@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/pcomans/rex-board/internal/board"
-	"github.com/pcomans/rex-board/internal/epoch"
 	"github.com/pcomans/rex-board/internal/records"
+	"github.com/pcomans/rex-board/internal/rex"
 )
 
 func leaseOwner(r *records.Record) board.LeaseOwner {
@@ -199,7 +199,7 @@ func (a *App) leaseAgentPresent(r *records.Record, p *leaseProcess) bool {
 		if !ok {
 			return false
 		}
-		win, ok := rexWindow(view, r.Str("window_id"))
+		win, ok := rex.FindWindow(view.Windows, r.Str("window_id"))
 		blocks := managedBlocks(r, win)
 		if !ok || len(blocks) != 1 {
 			return false
@@ -220,82 +220,6 @@ func (a *App) leaseAgentPresent(r *records.Record, p *leaseProcess) bool {
 	}
 	p.window = r.Str("window_id")
 	return p.alive()
-}
-
-// Publish the tab and its turn flags together, under the same lock used by
-// expireLease. Renewal may extend the deadline during launch. Losing the
-// claim must never turn a late Rex response into a new active binding.
-func (a *App) publishManagedTab(before *records.Record, sid, wid string, resume bool) error {
-	published := false
-	err := records.Update(before.File, func(cur *records.Record) {
-		if !sameLaunchBinding(before, cur) {
-			return
-		}
-		cur.SetString("status", "active")
-		cur.SetString("session_id", sid)
-		cur.SetString("window_id", wid)
-		cur.SetNull("archived_at")
-		cur.SetNull("board_block")
-		cur.SetNull("board_status_at")
-		cur.SetNull("board_turn_at")
-		cur.SetString("board_running", fmt.Sprint(!resume))
-		cur.SetString("board_reserved", fmt.Sprint(resume))
-		cur.SetString("board_need_prompt", fmt.Sprint(resume))
-		cur.SetNull("board_need_resume")
-		cur.SetNull("board_fresh")
-		if cur.Str("board_role") == "worker" {
-			cur.SetString("last_active", epoch.Now())
-		}
-		if !resume {
-			markTurnStarted(cur)
-			consumeNotices(cur)
-		}
-		published = true
-	})
-	if err == nil && published {
-		return nil
-	}
-	if err == nil {
-		err = errors.New("Board binding or claim changed during launch")
-	}
-	if closeErr := a.rollbackBoardTab(before, sid, wid); closeErr != nil {
-		return errors.Join(err, closeErr)
-	}
-	return err
-}
-
-// The launch lost its claim before publication. Keep the exact rejected
-// tab separate from the binding, which may already describe a newer claim.
-func (a *App) rollbackBoardTab(r *records.Record, sid, wid string) error {
-	a.cancelLaunch(r)
-	if a.rex.CloseWindow(sid, wid) {
-		return nil
-	}
-	err := records.Update(r.File, func(cur *records.Record) {
-		cur.SetString("board_rollback_session", sid)
-		cur.SetString("board_rollback_window", wid)
-	})
-	if a.board != nil {
-		a.board.retryTask(r.Str("board_channel"), r.Str("board_thread"))
-	}
-	return errors.Join(fmt.Errorf("could not close unpublished tab %s in %s", wid, sid), err)
-}
-
-func rollbackPending(r *records.Record) bool {
-	return r.Str("board_rollback_window") != ""
-}
-
-func (w *watcher) retryRollback(r *records.Record) error {
-	sid, wid := r.Str("board_rollback_session"), r.Str("board_rollback_window")
-	if !w.rex.CloseWindow(sid, wid) && w.readTabs().state(sid, wid) != "gone" {
-		return fmt.Errorf("cannot confirm closure of unpublished tab %s in %s", wid, sid)
-	}
-	return records.Update(r.File, func(cur *records.Record) {
-		if cur.Str("board_rollback_session") == sid && cur.Str("board_rollback_window") == wid {
-			cur.SetNull("board_rollback_session")
-			cur.SetNull("board_rollback_window")
-		}
-	})
 }
 
 func (b *boardRuntime) superviseLease(ctx context.Context, a *App, r *records.Record, process *leaseProcess) {

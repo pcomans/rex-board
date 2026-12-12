@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +19,9 @@ func TestBoardLaunchBarrier(t *testing.T) {
 		t.Run(boundary, func(t *testing.T) {
 			w, r := testBoardWatcher(t, &standIn{}, 1)
 			defer w.board.Stop()
+			w.board.config.Scope = "sample-team"
+			r.SetString("agent", "fx")
+			w.fx = t.TempDir()
 			r.SetString("status", "closed")
 			r.SetString("board_running", "false")
 			if err := r.Write(); err != nil {
@@ -28,6 +32,11 @@ func TestBoardLaunchBarrier(t *testing.T) {
 				if args[0] == "new" {
 					current, ok := records.Read(r.File)
 					ticket = current.Str("board_launch")
+					for _, want := range []string{"BOARD_URL=" + w.board.config.URL, "BOARD_PROFILE=worker-1", "BOARD_TASK=msg_running", "VERCEL_ORG_ID=sample-team", "FX_HOME=" + w.fx} {
+						if !slices.Contains(args, want) {
+							t.Fatalf("missing launch argument %q", want)
+						}
+					}
 					if !ok || ticket == "" || !strings.Contains(strings.Join(args, " "), r.File+" "+ticket) || current.Str("status") == "active" {
 						t.Fatal("Rex called without persisted launch intent")
 					}

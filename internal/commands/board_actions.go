@@ -96,18 +96,6 @@ func (w *watcher) turnSlotsUsed() int {
 	return n
 }
 
-func (w *watcher) setAgentEnvironment(r *records.Record) {
-	w.agentEnv = []string{"BOARD_URL=" + w.board.config.URL, "BOARD_PROFILE=" + r.Str("board_profile"), "BOARD_TASK=" + r.Str("board_task_id")}
-	if r.Str("agent") == "fx" && w.fx != "" {
-		w.agentEnv = append(w.agentEnv, "FX_HOME="+w.fx)
-	}
-	if w.board.config.Scope != "" {
-		w.agentEnv = append(w.agentEnv, "VERCEL_ORG_ID="+w.board.config.Scope)
-	}
-}
-
-func (w *watcher) restoreAgentEnvironment(old []string) { w.agentEnv = old }
-
 func (w *watcher) ensureLead(channel, threadID, taskID string) error {
 	if r := w.bindingByThread(threadID); r != nil {
 		if r.Str("status") == "pending" && r.Str("board_role") == "lead" {
@@ -174,9 +162,6 @@ func (w *watcher) openLead(r *records.Record, resume bool) error {
 	if len(command) == 0 {
 		return fmt.Errorf("Lead %s has no start/resume command", name)
 	}
-	old := w.agentEnv
-	w.setAgentEnvironment(r)
-	command = w.managedCommand(command)
 	if !resume {
 		if r.Str("board_decision_notice") != "" {
 			prompt += "\n" + boardWakePrompt(r)
@@ -188,7 +173,6 @@ func (w *watcher) openLead(r *records.Record, resume bool) error {
 		label += " / " + channel
 	}
 	sid, wid, opened := w.openManagedWindow(r, r.Str("repo"), label, r.Str("name"), r.Str("path"), command)
-	w.agentEnv = old
 	if !opened {
 		return fmt.Errorf("couldn't open Lead tab")
 	}
@@ -348,9 +332,6 @@ func (w *watcher) openWorker(r *records.Record) error {
 		return fmt.Errorf("cannot read claimed binding %s", r.File)
 	}
 	r = current
-	old := w.agentEnv
-	w.setAgentEnvironment(r)
-	defer w.restoreAgentEnvironment(old)
 	if r.Str("status") == "pending" && exists(r.Str("path")) {
 		if !w.preparedCheckout(r) {
 			w.logf("Board %s: interrupted checkout cannot be verified, left untouched", r.Str("name"))
@@ -588,14 +569,15 @@ func (w *watcher) restartManagedBinding(r *records.Record) error {
 	if !holdsBoardSlot(r) && w.turnSlotsUsed() >= w.board.config.MaxActive {
 		return nil
 	}
-	old := w.agentEnv
-	w.setAgentEnvironment(r)
-	defer w.restoreAgentEnvironment(old)
 	var prompt string
 	if fresh {
 		prompt = workerPrompt(r.Str("board_task_id"))
 	}
-	if st := w.restore([]string{id(r)}, prompt); st.Failed() {
+	current, ok := records.Read(r.File)
+	if !ok || current.Str("board_role") != "worker" || !w.board.routed(current) || leaseOwner(current) != leaseOwner(r) || !leaseActive(current) {
+		return fmt.Errorf("cannot verify worker before restore")
+	}
+	if st := w.restoreWorkspace(current, prompt); st.Failed() {
 		w.board.retryTask(r.Str("board_channel"), r.Str("board_thread"))
 		return fmt.Errorf("resume worker: %s", st.Msg)
 	}

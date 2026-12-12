@@ -47,9 +47,9 @@ A verified checkout is recorded before opening Rex. A retry checks its repositor
 
 | Boundary | Recovery |
 | --- | --- |
-| Before opening Rex | Save a unique launch ticket. Rex starts a wrapper that waits up to 30 seconds for publication. |
+| Before opening Rex | Save a unique launch ticket. Build the command with the Board settings for this binding. Rex starts a wrapper that waits up to 30 seconds for publication. |
 | Lost Rex response or interrupted publication | Cancel the unpublished ticket on failure or restart. A delayed wrapper exits without starting an agent. Retry from current Board state. |
-| Tab published | The wrapper consumes its ticket once under the record lock after checking the tab IDs and any required lease. If the wrapper exits before starting the agent, reconcile the published tab through Rex. |
+| Tab published | New and restored tabs save their IDs and turn state together under the record lock. The wrapper consumes its ticket once under the record lock after checking the tab IDs and any required lease. If the wrapper exits before starting the agent, reconcile the published tab through Rex. |
 | Before sending a wake | Record the pane, timestamp and last queued reply ID, reserve capacity and consume the queued notices together. A replay of that reply does not cause another send. |
 | Missing send acknowledgement | Keep the reservation. Only newer working or done activity from the verified agent in that pane resolves the uncertainty. Queue later replies separately. Confirmed closure releases the delivery hold without scheduling the uncertain prompt again. |
 

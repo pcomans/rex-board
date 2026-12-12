@@ -88,7 +88,6 @@ type App struct {
 	board    *boardRuntime
 	leaseRex *rex.Rex   // independent connection for expiry while the event loop is busy
 	boardMu  sync.Mutex // serialize transport replacement and signal shutdown
-	agentEnv []string   // Board context for a newly opened managed agent
 }
 
 // Load reads the settings from the environment and makes the state folder.
@@ -320,13 +319,4 @@ func (a *App) loadAgents() []agents.Agent { return agents.Load(a.agents) }
 func (a *App) agent(name string) agents.Agent {
 	ag, _ := agents.Find(a.loadAgents(), name)
 	return ag
-}
-
-// managedCommand adds Board identity/context without passing task text through
-// a shell. It is empty for ordinary infrastructure commands.
-func (a *App) managedCommand(command []string) []string {
-	if len(a.agentEnv) == 0 {
-		return command
-	}
-	return append(append([]string{"env"}, a.agentEnv...), command...)
 }

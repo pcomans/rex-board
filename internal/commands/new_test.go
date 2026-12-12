@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pcomans/rex-board/internal/board"
 	"github.com/pcomans/rex-board/internal/git"
 	"github.com/pcomans/rex-board/internal/records"
 	"github.com/pcomans/rex-board/internal/rex"
@@ -15,6 +16,8 @@ import (
 // the branch gained in the meantime.
 func TestFailedNewPreservesPendingBoardBinding(t *testing.T) {
 	a := testApp(t, &standIn{})
+	a.board = newBoardRuntime(board.Config{URL: "https://example.invalid"})
+	defer a.board.Stop()
 	if err := os.WriteFile(a.agents, []byte("Shell | zsh | | \n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -40,6 +43,8 @@ func TestFailedNewPreservesPendingBoardBinding(t *testing.T) {
 
 func TestBoardSourceBranchSuppliesImplementationCommit(t *testing.T) {
 	a := testApp(t, &standIn{})
+	a.board = newBoardRuntime(board.Config{URL: "https://example.invalid"})
+	defer a.board.Stop()
 	if err := os.WriteFile(a.agents, []byte("Shell | zsh | | \n"), 0o644); err != nil {
 		t.Fatal(err)
 	}

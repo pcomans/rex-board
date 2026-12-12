@@ -266,10 +266,6 @@ func (a *App) pickArchived() (*records.Record, Status) {
 // Restore is `rex-board restore [NAME]`: recreate an archived workspace and
 // resume its agent.
 func (a *App) Restore(args []string) Status {
-	return a.restore(args, "")
-}
-
-func (a *App) restore(args []string, freshPrompt string) Status {
 	var r *records.Record
 	var st Status
 	if len(args) > 0 && args[0] != "" {
@@ -280,12 +276,16 @@ func (a *App) restore(args []string, freshPrompt string) Status {
 	if st.Failed() {
 		return st
 	}
+	if r.Str("board_thread") != "" {
+		return refuse("Board workspaces resume through the dispatcher")
+	}
+	return a.restoreWorkspace(r, "")
+}
+
+func (a *App) restoreWorkspace(r *records.Record, freshPrompt string) Status {
 	wsName, dir, repo, branch, status := r.Str("name"), r.Str("path"), r.Str("repo"), r.Str("branch"), r.Str("status")
 	if status != "archived" && status != "closed" {
 		return refuse("'%s' is open already", wsName)
-	}
-	if r.Str("board_thread") != "" && (r.Str("board_role") != "worker" || !validWorkerLease(r) || len(a.agentEnv) == 0) {
-		return refuse("Board workspaces resume through the dispatcher")
 	}
 	if status == "closed" && isDir(dir) {
 		// its worktree is still there, unsaved work and all
@@ -321,13 +321,12 @@ func (a *App) restore(args []string, freshPrompt string) Status {
 	if r.Str("board_role") == "worker" && (!a.boundCheckout(r) || a.verifyWorkerLaunch(r) != nil) {
 		return refuse("cannot verify the retained checkout or worker lease")
 	}
-	cmd := a.managedCommand(command)
 	var sid, wid string
 	var ok bool
 	if r.Str("board_role") == "worker" {
-		sid, wid, ok = a.openManagedWindow(r, repo, a.repoLabel(repo), r.Or("display", "name"), dir, cmd)
+		sid, wid, ok = a.openManagedWindow(r, repo, a.repoLabel(repo), r.Or("display", "name"), dir, command)
 	} else {
-		sid, wid, ok = a.openWorkspace(repo, r.Or("display", "name"), dir, cmd)
+		sid, wid, ok = a.openWorkspace(repo, r.Or("display", "name"), dir, command)
 	}
 	if !ok {
 		return refuse("couldn't open a Rex tab")
@@ -350,7 +349,7 @@ func (a *App) restore(args []string, freshPrompt string) Status {
 		}
 	}
 	infof("Restored '%s' at %s", wsName, a.tilde(dir))
-	if len(a.agentEnv) == 0 {
+	if r.Str("board_role") != "worker" {
 		a.selectSession(sid, wid, wsName)
 	}
 	return Status{}

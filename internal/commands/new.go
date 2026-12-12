@@ -218,7 +218,7 @@ func (a *App) createBranchWorkspace(repo, branch, base, agentChoice, pr, prompt 
 	if st.Failed() {
 		return st
 	}
-	start := a.managedCommand(agents.Words(a.agent(agentName).Start))
+	start := agents.Words(a.agent(agentName).Start)
 	if prompt != "" {
 		if len(start) == 0 {
 			return refuse("%s has no agent to send the prompt to", agentName)
@@ -325,11 +325,7 @@ func (a *App) createBranchWorkspace(repo, branch, base, agentChoice, pr, prompt 
 				r.SetNull("pr")
 			}
 			r.SetString("agent", agentName)
-			r.SetString("session_id", sid)
-			r.SetString("window_id", wid)
-			r.SetString("status", "active")
 			r.SetString("created_at", epoch.Now())
-			r.SetNull("archived_at")
 		}
 		if pendingBoard != nil {
 			// Preserve a renewal that raced a slow fetch. Never republish an
@@ -340,9 +336,7 @@ func (a *App) createBranchWorkspace(repo, branch, base, agentChoice, pr, prompt 
 					return
 				}
 				publish(cur)
-				markTurnStarted(cur)
-				cur.SetString("board_reserved", "false")
-				consumeNotices(cur)
+				setManagedTab(cur, sid, wid, false)
 				published = true
 			})
 			if err != nil {
@@ -355,6 +349,10 @@ func (a *App) createBranchWorkspace(repo, branch, base, agentChoice, pr, prompt 
 		}
 		r := records.New(sf)
 		publish(r)
+		r.SetString("session_id", sid)
+		r.SetString("window_id", wid)
+		r.SetString("status", "active")
+		r.SetNull("archived_at")
 		if err := r.Write(); err != nil {
 			return failure(err)
 		}
@@ -411,7 +409,7 @@ func (a *App) createBranchWorkspace(repo, branch, base, agentChoice, pr, prompt 
 		prNote = " (PR #" + pr + ")"
 	}
 	info("Created " + name + " " + how + prNote)
-	if len(a.agentEnv) == 0 {
+	if pendingBoard == nil {
 		a.selectSession(sid, wid, name)
 	}
 	return Status{}
