@@ -1,4 +1,4 @@
-// Package run starts the external programs tinyarms drives (rex, git, gh,
+// Package run starts the external programs rex-board drives (rex, git, gh,
 // lsof, ps).
 package run
 

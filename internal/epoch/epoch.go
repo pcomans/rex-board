@@ -1,4 +1,4 @@
-// Package epoch reads and writes the times tinyarms and the tools it reads
+// Package epoch reads and writes the times rex-board and the tools it reads
 // keep in their files.
 package epoch
 

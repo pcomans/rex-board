@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-// A record as tinyarms writes it, with a field from a newer version
+// A record as rex-board writes it, with a field from a newer version
 // (an object) that this one doesn't know.
 const sample = `{
   "name": "first-one",

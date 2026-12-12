@@ -6,7 +6,7 @@ func TestParse(t *testing.T) {
 	for in, want := range map[string]int64{
 		"2026-11-30T13:04:01.19981-08:00": 1796072641, // Rex
 		"2026-11-30T21:04:01.199Z":        1796072641, // Claude Code
-		"2026-11-30T21:04:01Z":            1796072641, // tinyarms' records
+		"2026-11-30T21:04:01Z":            1796072641, // rex-board' records
 		"2026-12-01T02:34:01+05:30":       1796072641,
 	} {
 		got, ok := Parse(in)

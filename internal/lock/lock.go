@@ -1,6 +1,6 @@
 // Package lock holds kernel locks (flock(2)) on files. The kernel drops a
 // lock however its holder ends, so a lock never goes stale. On macOS these
-// exclude the fcntl locks zsh's `zsystem flock` takes, so tinyarms processes
+// exclude the fcntl locks zsh's `zsystem flock` takes, so rex-board processes
 // written in either language keep each other out.
 package lock
 

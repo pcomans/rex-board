@@ -1,6 +1,6 @@
 // Package rex talks to the Rex server: over its socket from background
 // processes, through the rex CLI from commands you run (which may start a
-// server) and wherever $TINYARMS_REX stands in for Rex.
+// server) and wherever $REX_BOARD_REX stands in for Rex.
 package rex
 
 import (
@@ -11,10 +11,10 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/vercel-labs/rex-tinyarms/internal/run"
+	"github.com/pcomans/rex-board/internal/run"
 )
 
-// Rex is the Rex server tinyarms talks to.
+// Rex is the Rex server rex-board talks to.
 type Rex struct {
 	// Run runs rex with args and returns its stdout, with rex's errors shown
 	// on our stderr if showErrors is set. ok is false if rex failed. Tests
@@ -35,7 +35,7 @@ type socket struct {
 
 // New is the real Rex. A background process talks to the server over its
 // socket, which never starts a server: an empty session list from a server
-// just started would look like every tab had closed. Where $TINYARMS_REX
+// just started would look like every tab had closed. Where $REX_BOARD_REX
 // stands in for rex, it runs that instead, with --autostart=false.
 func New(background bool) *Rex {
 	var flags []string
@@ -49,14 +49,14 @@ func New(background bool) *Rex {
 		}
 		return run.Output(cmd)
 	}}
-	if background && os.Getenv("TINYARMS_REX") == "" {
+	if background && os.Getenv("REX_BOARD_REX") == "" {
 		r.sock = &socket{}
 	}
 	return r
 }
 
 // OverSocket is true if this Rex talks to the server over its socket: in
-// a background process, unless $TINYARMS_REX stands in for Rex.
+// a background process, unless $REX_BOARD_REX stands in for Rex.
 func (r *Rex) OverSocket() bool { return r.sock != nil }
 
 // Over is this Rex talking over c alone: once c ends, every call fails.
@@ -96,25 +96,25 @@ func (r *Rex) block(sid, bid, method string, out any) bool {
 		map[string]any{"session_id": sid, "block_id": bid, "args": struct{}{}}, out)
 }
 
-// Bin is the rex command: $TINYARMS_REX, which tests point at failing stubs
+// Bin is the rex command: $REX_BOARD_REX, which tests point at failing stubs
 // to check that errors never delete anything, or rex.
 func Bin() string {
-	if b := os.Getenv("TINYARMS_REX"); b != "" {
+	if b := os.Getenv("REX_BOARD_REX"); b != "" {
 		return b
 	}
 	return "rex"
 }
 
 // FindOnPath puts the rex CLI on PATH if it isn't there: first the one
-// $TINYARMS_REX_CLI names (the config's rex setting), else one where Rex
+// $REX_BOARD_REX_CLI names (the config's rex setting), else one where Rex
 // installs it. Processes Rex starts from init.lua don't get it on their
-// PATH, or every rex command they run would fail. Unlike $TINYARMS_REX,
+// PATH, or every rex command they run would fail. Unlike $REX_BOARD_REX,
 // it's the real rex, so background processes still use the socket.
 func FindOnPath(home string) {
-	if os.Getenv("TINYARMS_REX") != "" {
+	if os.Getenv("REX_BOARD_REX") != "" {
 		return
 	}
-	if c := os.Getenv("TINYARMS_REX_CLI"); c != "" {
+	if c := os.Getenv("REX_BOARD_REX_CLI"); c != "" {
 		os.Setenv("PATH", filepath.Dir(c)+":"+os.Getenv("PATH"))
 		return
 	}

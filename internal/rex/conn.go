@@ -39,7 +39,7 @@ type reply struct {
 	ok      bool
 }
 
-// An Event is one of the server's events that tinyarms follows, checked
+// An Event is one of the server's events that rex-board follows, checked
 // and decoded: window_closed, session_created, session_destroyed,
 // session_view_changed, session_label_changed, window_label_changed,
 // event_dropped, and a terminal's program_status_changed. Type is the
@@ -152,7 +152,7 @@ const maxMessage = 1 << 20
 func (c *Conn) hello(ctx context.Context) bool {
 	hello, _ := json.Marshal(map[string]any{
 		"type": "hello", "api_revision": apiRevision,
-		"client": map[string]string{"kind": "other", "name": "tinyarms"},
+		"client": map[string]string{"kind": "other", "name": "rex-board"},
 	})
 	if c.ws.Write(ctx, websocket.MessageText, hello) != nil {
 		return false

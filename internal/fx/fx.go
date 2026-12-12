@@ -28,8 +28,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/vercel-labs/rex-tinyarms/internal/lines"
-	"github.com/vercel-labs/rex-tinyarms/internal/view"
+	"github.com/pcomans/rex-board/internal/lines"
+	"github.com/pcomans/rex-board/internal/view"
 )
 
 // IdleMinutes is how long a child may go without a word before it's taken
@@ -124,7 +124,7 @@ func Recent(fxHome string) []string {
 	return logs
 }
 
-// A record is one line of a log, as far as tinyarms reads it.
+// A record is one line of a log, as far as rex-board reads it.
 type record struct {
 	Kind  string          `json:"kind"`
 	Key   string          `json:"key"`
@@ -133,7 +133,7 @@ type record struct {
 	Data  json.RawMessage `json:"data"`
 }
 
-// data is an item's data, as far as tinyarms reads it. Missing fields are "".
+// data is an item's data, as far as rex-board reads it. Missing fields are "".
 type data struct {
 	Text          string `json:"text"`
 	ToolName      string `json:"tool_name"`

@@ -1,0 +1,226 @@
+package board
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os/exec"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// Client invokes the user's Vercel CLI. Run is replaceable in unit tests.
+type Client struct {
+	config Config
+	Vercel string
+	Run    func(context.Context, ...string) ([]byte, error)
+}
+
+func NewClient(c Config) *Client {
+	return &Client{config: c, Vercel: "vercel"}
+}
+
+func (c *Client) command(ctx context.Context, args ...string) *exec.Cmd {
+	args = append([]string{"board"}, args...)
+	args = append(args, "--url", c.config.URL)
+	if c.config.Scope != "" {
+		args = append(args, "--scope", c.config.Scope)
+	}
+	cmd := exec.CommandContext(ctx, c.Vercel, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+	}
+	return cmd
+}
+
+func (c *Client) output(ctx context.Context, args ...string) ([]byte, error) {
+	if c.Run != nil {
+		return c.Run(ctx, args...)
+	}
+	cmd := c.command(ctx, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return nil, fmt.Errorf("vercel board %s: %w: %s", strings.Join(args, " "), err, msg)
+		}
+		return nil, fmt.Errorf("vercel board %s: %w", strings.Join(args, " "), err)
+	}
+	return out, nil
+}
+
+// Cursor captures a channel's current event position before reconciliation.
+func (c *Client) Cursor(ctx context.Context, channel string) (string, error) {
+	out, err := c.output(ctx, "read", channel, "--json", "--limit", "1")
+	if err != nil {
+		return "", err
+	}
+	var answer struct {
+		Cursor string `json:"cursor"`
+	}
+	if err := json.Unmarshal(out, &answer); err != nil || answer.Cursor == "" {
+		return "", fmt.Errorf("parse Board channel cursor")
+	}
+	return answer.Cursor, nil
+}
+
+// Tasks lists one configured channel, following Board's cursor pagination.
+func (c *Client) Tasks(ctx context.Context, channel string) ([]TaskView, error) {
+	var all []TaskView
+	after := ""
+	seen := map[string]bool{}
+	for {
+		args := []string{"tasks", channel, "--state", "all", "--json", "--limit", "50"}
+		if after != "" {
+			args = append(args, "--after", after)
+		}
+		out, err := c.output(ctx, args...)
+		if err != nil {
+			return nil, err
+		}
+		var page struct {
+			Tasks  []TaskView `json:"tasks"`
+			Cursor string     `json:"cursor"`
+		}
+		if err := json.Unmarshal(out, &page); err != nil {
+			return nil, fmt.Errorf("parse Board tasks: %w", err)
+		}
+		for _, t := range page.Tasks {
+			if t.ID() != "" {
+				all = append(all, t)
+			}
+		}
+		if len(page.Tasks) < 50 || page.Cursor == "" || page.Cursor == after || seen[page.Cursor] {
+			return all, nil
+		}
+		seen[page.Cursor] = true
+		after = page.Cursor
+	}
+}
+
+// Task rereads one thread's current state after an event.
+func (c *Client) Task(ctx context.Context, id string) (TaskView, error) {
+	out, err := c.output(ctx, "read", id, "--json")
+	if err != nil {
+		return TaskView{}, err
+	}
+	var t TaskView
+	if err := json.Unmarshal(out, &t); err != nil || t.ID() == "" || t.Task.State == "" {
+		return TaskView{}, fmt.Errorf("parse Board task %s", id)
+	}
+	return t, nil
+}
+
+// Claim claims a particular task under profile and returns its actual lease.
+func (c *Client) Claim(ctx context.Context, id, profile string, lease time.Duration) (TaskView, error) {
+	return c.taskWrite(ctx, "claim", id, profile, fmt.Sprintf("%ds", int(lease/time.Second)))
+}
+
+// Renew extends an existing claim under the same Board profile.
+func (c *Client) Renew(ctx context.Context, id, profile string, lease time.Duration) error {
+	_, err := c.taskWrite(ctx, "renew", id, profile, fmt.Sprintf("%ds", int(lease/time.Second)))
+	return err
+}
+
+func (c *Client) Release(ctx context.Context, id, profile string) error {
+	_, err := c.taskWrite(ctx, "release", id, profile, "")
+	return err
+}
+
+func (c *Client) taskWrite(ctx context.Context, action, id, profile, lease string) (TaskView, error) {
+	args := []string{"tasks", action, id, "--as", profile, "--json"}
+	if lease != "" && (action == "claim" || action == "renew") {
+		args = append(args, "--lease", lease)
+	}
+	out, err := c.output(ctx, args...)
+	if err != nil {
+		return TaskView{}, err
+	}
+	var answer struct {
+		Task  TaskView `json:"task"`
+		Claim *Claim   `json:"claim"`
+	}
+	if err := json.Unmarshal(out, &answer); err != nil || answer.Task.ID() == "" {
+		return TaskView{}, fmt.Errorf("parse Board task %s result", action)
+	}
+	// The nested task owns the actor. The sparse top-level claim only carries
+	// epoch/expiry and must never erase it.
+	if answer.Claim != nil && answer.Task.Task.Claim != nil {
+		answer.Task.Task.Claim.Until = answer.Claim.Until
+	}
+	if action == "claim" && (answer.Task.Task.State != "claimed" || answer.Task.Task.Claim == nil || answer.Task.Task.Claim.Actor == "") {
+		return TaskView{}, fmt.Errorf("Board claim %s returned no owned claim", id)
+	}
+	return answer.Task, nil
+}
+
+// Tail streams a single exact channel until ctx ends. No process is left
+// behind: CommandContext kills tail, and the returned error channel closes
+// only after Wait has reaped it.
+func (c *Client) Tail(ctx context.Context, channel, after string) (<-chan Event, <-chan error) {
+	events := make(chan Event, 64)
+	done := make(chan error, 1)
+	args := []string{"tail", channel, "--json"}
+	if after != "" {
+		args = append(args, "--after", after)
+	}
+	cmd := c.command(ctx, args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		close(events)
+		done <- err
+		close(done)
+		return events, done
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		close(events)
+		done <- err
+		close(done)
+		return events, done
+	}
+	go func() {
+		defer close(events)
+		defer close(done)
+		scanner := bufio.NewScanner(stdout)
+		scanner.Buffer(make([]byte, 64*1024), 2*1024*1024)
+		for scanner.Scan() {
+			var e Event
+			if json.Unmarshal(scanner.Bytes(), &e) != nil || e.Type == "" {
+				continue // unstable external records fail quietly, never stopping other channels
+			}
+			select {
+			case events <- e:
+			case <-ctx.Done():
+			}
+			if ctx.Err() != nil {
+				break
+			}
+		}
+		err := scanner.Err()
+		if err == nil {
+			err = cmd.Wait()
+		} else {
+			_ = cmd.Wait()
+		}
+		if ctx.Err() != nil {
+			done <- nil
+			return
+		}
+		if err != nil && stderr.Len() > 0 {
+			err = fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+		}
+		done <- err
+	}()
+	return events, done
+}

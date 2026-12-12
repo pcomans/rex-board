@@ -44,8 +44,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/vercel-labs/rex-tinyarms/internal/epoch"
-	"github.com/vercel-labs/rex-tinyarms/internal/lines"
+	"github.com/pcomans/rex-board/internal/epoch"
+	"github.com/pcomans/rex-board/internal/lines"
 )
 
 // Grace is how many seconds a transcript may be written after its finished

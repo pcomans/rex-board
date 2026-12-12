@@ -10,28 +10,20 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/vercel-labs/rex-tinyarms/internal/claude"
-	"github.com/vercel-labs/rex-tinyarms/internal/fx"
-	"github.com/vercel-labs/rex-tinyarms/internal/lines"
-	"github.com/vercel-labs/rex-tinyarms/internal/rex"
-	"github.com/vercel-labs/rex-tinyarms/internal/run"
-	paneview "github.com/vercel-labs/rex-tinyarms/internal/view"
+	"github.com/pcomans/rex-board/internal/claude"
+	"github.com/pcomans/rex-board/internal/fx"
+	"github.com/pcomans/rex-board/internal/lines"
+	"github.com/pcomans/rex-board/internal/rex"
+	"github.com/pcomans/rex-board/internal/run"
+	paneview "github.com/pcomans/rex-board/internal/view"
 )
 
 // Start starts the background processes in their own sessions. Processes
 // Rex starts from init.lua can be killed by Rex later, so the config calls
 // this instead. Each exits at once if a copy is already running.
 func (a *App) Start() Status {
-	if exists(a.snapshot()) {
-		if inst := a.rex.InstanceID(); inst != "" {
-			a.reviveCheck(inst)
-		}
-	}
-	if exists(a.revive()) {
-		run.Detach(a.self, "revive-prompt")
-	}
 	run.Detach(a.self, "watch")
-	if os.Getenv("TINYARMS_SUBAGENTS") == "1" {
+	if os.Getenv("REX_BOARD_SUBAGENTS") == "1" {
 		run.Detach(a.self, "subagents")
 	} else {
 		a.stopSubagents()
@@ -260,7 +252,7 @@ func (a *App) Subagents(args []string) Status {
 	}
 	for {
 		s.once()
-		time.Sleep(seconds("TINYARMS_SUBAGENT_SECONDS", 2))
+		time.Sleep(seconds("REX_BOARD_SUBAGENT_SECONDS", 2))
 	}
 }
 
@@ -286,7 +278,7 @@ func (a *App) stopSubagents() {
 		return // none was started
 	}
 	out, ok := run.Output(exec.Command("ps", "-o", "command=", "-p", strconv.Itoa(pid)))
-	if ok && strings.HasSuffix(run.Trim(out), "tinyarms subagents") {
+	if ok && strings.HasSuffix(run.Trim(out), "rex-board subagents") {
 		syscall.Kill(pid, syscall.SIGTERM) // it may have just ended
 	}
 }

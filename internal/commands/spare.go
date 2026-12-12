@@ -5,14 +5,14 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/vercel-labs/rex-tinyarms/internal/git"
-	"github.com/vercel-labs/rex-tinyarms/internal/lock"
-	"github.com/vercel-labs/rex-tinyarms/internal/run"
+	"github.com/pcomans/rex-board/internal/git"
+	"github.com/pcomans/rex-board/internal/lock"
+	"github.com/pcomans/rex-board/internal/run"
 )
 
 // A fresh checkout of a big repo is slow (about 11s for 69k files). So each
 // repo keeps one ready checkout, a "spare": a detached worktree at
-// $TINYARMS_HOME/.spares/<repo>. New moves the spare into place and switches
+// $REX_BOARD_HOME/.spares/<repo>. New moves the spare into place and switches
 // it to a new branch on the latest origin/<base>, so git only rewrites the
 // files that changed since the spare was made. A replacement spare is built
 // in the background.
@@ -110,7 +110,7 @@ func (a *App) placeWorktree(repo, dir, label string, switchArgs, addArgs []strin
 		if git.Shown(dir, append([]string{"-c", "checkout.workers=0", "switch", "--quiet"}, switchArgs...)...) {
 			return Status{}
 		}
-		warnf("tinyarms: the ready checkout couldn't switch; making a fresh one")
+		warnf("rex-board: the ready checkout couldn't switch; making a fresh one")
 		if !git.RemoveWorktree(repo, dir) {
 			return shown
 		}

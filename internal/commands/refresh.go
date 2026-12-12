@@ -11,11 +11,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/vercel-labs/rex-tinyarms/internal/git"
-	"github.com/vercel-labs/rex-tinyarms/internal/lock"
-	"github.com/vercel-labs/rex-tinyarms/internal/records"
-	"github.com/vercel-labs/rex-tinyarms/internal/rex"
-	"github.com/vercel-labs/rex-tinyarms/internal/run"
+	"github.com/pcomans/rex-board/internal/git"
+	"github.com/pcomans/rex-board/internal/lock"
+	"github.com/pcomans/rex-board/internal/records"
+	"github.com/pcomans/rex-board/internal/rex"
+	"github.com/pcomans/rex-board/internal/run"
 )
 
 // prBadge is "PR#123 open" for the branch's pull request, or "".

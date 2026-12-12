@@ -11,12 +11,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/vercel-labs/rex-tinyarms/internal/claude"
-	"github.com/vercel-labs/rex-tinyarms/internal/epoch"
-	"github.com/vercel-labs/rex-tinyarms/internal/fsevents"
-	"github.com/vercel-labs/rex-tinyarms/internal/git"
-	"github.com/vercel-labs/rex-tinyarms/internal/records"
-	"github.com/vercel-labs/rex-tinyarms/internal/rex"
+	"github.com/pcomans/rex-board/internal/claude"
+	"github.com/pcomans/rex-board/internal/epoch"
+	"github.com/pcomans/rex-board/internal/fsevents"
+	"github.com/pcomans/rex-board/internal/git"
+	"github.com/pcomans/rex-board/internal/records"
+	"github.com/pcomans/rex-board/internal/rex"
 )
 
 // ---------- the background process ----------
@@ -36,10 +36,10 @@ import (
 // connecting, or reconnecting to a server that restarted, it reads
 // everything again and runs a round at once.
 
-// roundEvery is how often the slow round runs: TINYARMS_REFRESH_SECONDS,
+// roundEvery is how often the slow round runs: REX_BOARD_REFRESH_SECONDS,
 // unless it isn't a positive number, else five minutes.
 func roundEvery() time.Duration {
-	if d := seconds("TINYARMS_REFRESH_SECONDS", 300); d > 0 {
+	if d := seconds("REX_BOARD_REFRESH_SECONDS", 300); d > 0 {
 		return d
 	}
 	return 300 * time.Second
@@ -59,15 +59,18 @@ type watcher struct {
 }
 
 func (a *App) newWatcher() *watcher {
-	staleDays, err := strconv.ParseFloat(os.Getenv("TINYARMS_STALE_DAYS"), 64)
+	staleDays, err := strconv.ParseFloat(os.Getenv("REX_BOARD_STALE_DAYS"), 64)
 	if err != nil {
-		staleDays = 3
+		staleDays = 0
 	}
 	return &watcher{App: a, badges: badges{}, views: map[string]rex.View{}, activity: map[string]int64{}, staleDays: staleDays}
 }
 
 // Watch is the background process. One instance.
 func (a *App) Watch() Status {
+	if a.board != nil {
+		defer a.board.Stop()
+	}
 	if _, ok := a.onlyOne("watch"); !ok {
 		return Status{}
 	}
@@ -83,6 +86,9 @@ func (a *App) Watch() Status {
 		if readTrim(pidfile) == pid {
 			os.Remove(pidfile) // exiting either way
 		}
+		if a.board != nil {
+			a.board.Stop()
+		}
 		os.Exit(1)
 	}()
 	w := a.newWatcher()
@@ -91,7 +97,7 @@ func (a *App) Watch() Status {
 		a.logf("can't follow file changes in %s; changed files won't count as activity", a.ws)
 	}
 	if !a.rex.OverSocket() {
-		// $TINYARMS_REX stands in for Rex: no events to follow, and the
+		// $REX_BOARD_REX stands in for Rex: no events to follow, and the
 		// real server is never dialed. Rounds and file changes go on.
 		w.follow(nil, files)
 	}
@@ -104,7 +110,7 @@ func (a *App) Watch() Status {
 			case rex.NoServer:
 				a.logf("Rex isn't answering; waiting for it")
 			case rex.NotRex:
-				a.logf("Rex answers, but not in the protocol tinyarms speaks; waiting for one that does")
+				a.logf("Rex answers, but not in the protocol rex-board speaks; waiting for one that does")
 			}
 			last = answer
 		}
@@ -141,6 +147,14 @@ func (w *watcher) follow(events <-chan rex.Event, files <-chan []string) {
 	w.round()
 	tick := time.NewTicker(roundEvery())
 	defer tick.Stop()
+	var boardFeed <-chan boardInput
+	var renew <-chan time.Time
+	if w.board != nil {
+		boardFeed = w.board.Start(w.App)
+		t := time.NewTicker(time.Duration(w.board.config.RenewSeconds) * time.Second)
+		renew = t.C
+		defer t.Stop()
+	}
 	for {
 		select {
 		case e, ok := <-events:
@@ -150,6 +164,10 @@ func (w *watcher) follow(events <-chan rex.Event, files <-chan []string) {
 			w.handle(e)
 		case b := <-files:
 			w.filesChanged(b, true)
+		case in := <-boardFeed:
+			w.handleBoard(in)
+		case <-renew:
+			w.renewBoardClaims()
 		case <-tick.C:
 			w.round()
 		case <-w.snapDue:
@@ -307,6 +325,23 @@ func (w *watcher) resync() {
 		sid := r.Str("session_id")
 		if win, ok := w.window(sid, r.Str("window_id")); ok {
 			w.noteActivity(r, agentActive(w.rex, sid, win.Blocks()))
+			if r.Str("board_thread") != "" && (r.Str("board_running") == "true" || r.Str("board_reserved") == "true") {
+				blocks := win.Blocks()
+				alive := false
+				if len(blocks) > 0 {
+					if p, ok := w.rex.PaneProcess(sid, blocks[0]); ok && p.Foreground != nil {
+						name, _, found := readProcessesForBoard(w, p.Foreground.PID)
+						alive = found && name == r.Str("agent")
+					}
+				}
+				if !alive {
+					_ = records.Update(r.File, func(r *records.Record) {
+						r.SetString("board_running", "false")
+						r.SetString("board_reserved", "false")
+						r.SetString("board_need_resume", "true")
+					})
+				}
+			}
 		}
 	}
 }
@@ -335,11 +370,15 @@ func agentActive(r *rex.Rex, sid string, blocks []string) int64 {
 
 // agentReported notes an agent's report as it happens.
 func (w *watcher) agentReported(sid, bid string, s rex.Status) {
+	r := w.workspaceOfBlock(sid, bid)
+	if r != nil && r.Str("board_thread") != "" {
+		w.boardAgentStatus(sid, bid, r, s)
+	}
 	t, ok := epoch.Parse(s.UpdatedAt)
 	if !ok || !working(s.State) {
 		return
 	}
-	if r := w.workspaceOfBlock(sid, bid); r != nil {
+	if r != nil {
 		w.noteActivity(r, t)
 	}
 }
@@ -474,23 +513,23 @@ func (w *watcher) labelRepoSessions(sessions []rex.Session) {
 	}
 }
 
-// relabel gives a workspace's tab the label it should have: "⎇ name", its
-// PR badge, and a clock if it's stale. With slow, its PR badge and slow
+// relabel gives a tab its Board state or conversation icon, its PR badge,
+// and the user-chosen display name. With slow, its PR badge and slow
 // activity are looked up first; otherwise the badge is the one the last
 // round found, or the one the tab shows, since only the slow round looks
 // badges up.
 // A tab renamed in Rex keeps its new name as the workspace's display name;
-// tinyarms only adds the mark and the PR state around it. renamed is true
+// rex-board only adds the mark and the PR state around it. renamed is true
 // if the tab was relabeled.
 func (w *watcher) relabel(r *records.Record, slow bool) (renamed bool) {
 	sid, wid := r.Str("session_id"), r.Str("window_id")
 	win, ok := w.window(sid, wid)
 	current := win.Label
 	if !ok || current == "" {
-		return false // tab was closed outside tinyarms, or Rex can't say
+		return false // tab was closed outside rex-board, or Rex can't say
 	}
 	dir := r.Str("path")
-	if slow {
+	if slow && r.Str("board_role") != "lead" {
 		commit, branch, _ := git.Head(dir)
 		if branch == "" {
 			branch = r.Str("branch")
@@ -499,7 +538,7 @@ func (w *watcher) relabel(r *records.Record, slow bool) (renamed bool) {
 		w.slowActivity(r)
 	}
 	display := r.Or("display", "name")
-	typed := strings.TrimSuffix(strings.TrimPrefix(current, tabMark+" "), " "+staleMark)
+	typed := strings.TrimSuffix(trimWorkspaceMark(current), " "+staleMark)
 	typed, badge, _ := strings.Cut(typed, " · ")
 	if typed != "" && typed != display {
 		display = typed
@@ -510,7 +549,7 @@ func (w *watcher) relabel(r *records.Record, slow bool) (renamed bool) {
 	if b, seen := w.badges[dir]; seen {
 		badge = b.text // else the tab keeps the badge it shows, if any
 	}
-	want := tabMark + " " + display
+	want := workspaceMark(r) + " " + display
 	if badge != "" {
 		want += " · " + badge
 	}

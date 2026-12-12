@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/vercel-labs/rex-tinyarms/internal/lines"
+	"github.com/pcomans/rex-board/internal/lines"
 )
 
 // The fixtures are records copied from real Claude Code 2.1.336 files, with

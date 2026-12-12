@@ -5,9 +5,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/vercel-labs/rex-tinyarms/internal/agents"
-	"github.com/vercel-labs/rex-tinyarms/internal/git"
-	"github.com/vercel-labs/rex-tinyarms/internal/rex"
+	"github.com/pcomans/rex-board/internal/agents"
+	"github.com/pcomans/rex-board/internal/git"
+	"github.com/pcomans/rex-board/internal/rex"
 )
 
 // The decisions that protect your work, one table each.
@@ -187,7 +187,7 @@ func TestAgentIn(t *testing.T) {
 	// ps -axo pid=,ppid=,args= of a workspace tab: the pane's shell runs
 	// the wrapper, which runs the agent.
 	p := parseProcesses(`    1     0 /sbin/launchd
-  100     1 sh -c "$@"; exec "${SHELL:-/bin/zsh}" -l tinyarms-agent claude --resume abc
+  100     1 sh -c "$@"; exec "${SHELL:-/bin/zsh}" -l rex-board-agent claude --resume abc
   101   100 claude --resume abc
   200     1 -zsh
   300     1 sbx exec box -- entrypoint pi --session x1

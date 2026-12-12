@@ -1,0 +1,339 @@
+package commands
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/pcomans/rex-board/internal/board"
+	"github.com/pcomans/rex-board/internal/records"
+)
+
+// boardRuntime owns Board transport and checkpoints. All state changes and Rex
+// actions happen in the watcher's event loop, not in these transport goroutines.
+type boardRuntime struct {
+	config board.Config
+	client *board.Client
+	input  chan boardInput
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	mu          sync.Mutex
+	started     bool
+	tailCancels map[string]context.CancelFunc
+	failed      map[string]string
+	wg          sync.WaitGroup
+}
+
+type boardInput struct {
+	channel  string
+	event    board.Event
+	snapshot *board.TaskView
+}
+
+func newBoardRuntime(config board.Config) *boardRuntime {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &boardRuntime{config: config, client: board.NewClient(config), input: make(chan boardInput, 256), ctx: ctx, cancel: cancel, tailCancels: map[string]context.CancelFunc{}, failed: map[string]string{}}
+}
+
+// Stop cancels and reaps every transport tail; normal service shutdown never
+// starts a Rex server or tears down unrelated tabs.
+func (b *boardRuntime) Stop() {
+	b.cancel()
+	b.mu.Lock()
+	for _, cancel := range b.tailCancels {
+		cancel()
+	}
+	b.mu.Unlock()
+	b.wg.Wait()
+}
+
+func (b *boardRuntime) cursorFile(channel string) string {
+	h := sha256.Sum256([]byte(channel))
+	return filepath.Join("board", hex.EncodeToString(h[:8])+".cursor")
+}
+
+func (b *boardRuntime) checkpoint(a *App, channel, cursor string) error {
+	if cursor == "" {
+		return nil
+	}
+	path := filepath.Join(a.state, b.cursorFile(channel))
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return records.WriteFile(path, []byte(cursor+"\n"))
+}
+
+// SnapshotCursor is only for explicit tests/status; it never contacts Board.
+func (b *boardRuntime) SnapshotCursor(a *App, channel string) string {
+	return readTrim(filepath.Join(a.state, b.cursorFile(channel)))
+}
+
+// Start begins one exact tail per configured channel. Repeated Rex reconnects
+// don't create more Board tails.
+func (b *boardRuntime) Start(a *App) <-chan boardInput {
+	b.mu.Lock()
+	if b.started {
+		b.mu.Unlock()
+		return b.input
+	}
+	b.started = true
+	b.mu.Unlock()
+	for _, route := range b.config.Routes {
+		b.wg.Add(1)
+		go func(channel string) {
+			defer b.wg.Done()
+			b.follow(a, channel)
+		}(route.Channel)
+	}
+	return b.input
+}
+
+func (b *boardRuntime) follow(a *App, channel string) {
+	ctx := b.ctx
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		cursor := b.SnapshotCursor(a, channel)
+		if cursor == "" {
+			var err error
+			cursor, err = b.client.Cursor(ctx, channel)
+			if err != nil {
+				a.logf("Board %s: %v", channel, err)
+				time.Sleep(5 * time.Second)
+				continue
+			}
+		}
+
+		a.logf("Board %s: following saved cursor", channel)
+		tailCtx, cancelTail := context.WithCancel(ctx)
+		b.mu.Lock()
+		b.tailCancels[channel] = cancelTail
+		b.mu.Unlock()
+		// Open replay before reconciling: events written while current tasks are
+		// listed are buffered. Listing after this cursor can duplicate a wakeup,
+		// but the task binding makes that harmless.
+		events, ended := b.client.Tail(tailCtx, channel, cursor)
+		tasks, err := b.client.Tasks(ctx, channel)
+		if err != nil {
+			a.logf("Board tasks %s: %v", channel, err)
+		} else {
+			a.logf("Board %s: reconciled %d tasks", channel, len(tasks))
+			for i := range tasks {
+				t := tasks[i]
+				a.logf("Board %s: transport task %s state=%q", channel, t.ID(), t.Task.State)
+				select {
+				case b.input <- boardInput{channel: channel, snapshot: &t}:
+				case <-ctx.Done():
+					cancelTail()
+					return
+				}
+			}
+		}
+		for events != nil {
+			select {
+			case e, ok := <-events:
+				if !ok {
+					events = nil
+					continue
+				}
+				select {
+				case b.input <- boardInput{channel: channel, event: e}:
+				case <-ctx.Done():
+					cancelTail()
+					return
+				}
+			case err := <-ended:
+				if err != nil {
+					a.logf("Board tail %s: %v", channel, err)
+				}
+				ended = nil
+			}
+		}
+		cancelTail()
+		b.mu.Lock()
+		delete(b.tailCancels, channel)
+		b.mu.Unlock()
+		// Disconnected paths continue from the durable checkpoint after a cheap
+		// backoff. A healthy tail never causes periodic task-list polling.
+		select {
+		case <-time.After(5 * time.Second):
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (b *boardRuntime) eventBlocked(channel, cursor string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	failed := b.failed[channel]
+	return failed != "" && cursor != failed
+}
+
+func (b *boardRuntime) failEvent(channel, cursor string) {
+	if cursor == "" {
+		return
+	}
+	b.mu.Lock()
+	b.failed[channel] = cursor
+	if cancel := b.tailCancels[channel]; cancel != nil {
+		cancel()
+	}
+	b.mu.Unlock()
+}
+
+func (b *boardRuntime) clearFailure(channel, cursor string) {
+	b.mu.Lock()
+	if b.failed[channel] == cursor {
+		delete(b.failed, channel)
+	}
+	b.mu.Unlock()
+}
+
+// handleBoard is one event-loop effect. Its cursor is committed only after the
+// handler's durable local updates and idempotent dispatch succeed.
+func (w *watcher) handleBoard(in boardInput) {
+	rt := w.board
+	if in.snapshot == nil && rt != nil && rt.eventBlocked(in.channel, in.event.Cursor) {
+		return // no later event may pass a failed effect's cursor
+	}
+	if in.snapshot != nil {
+		w.logf("Board snapshot %s: %s", in.snapshot.ID(), in.snapshot.Task.State)
+	} else {
+		w.logf("Board event %s: %s", in.channel, in.event.Type)
+	}
+	if rt == nil || in.channel == "" {
+		return
+	}
+	var err error
+	if in.snapshot != nil {
+		err = w.processBoardTask(*in.snapshot)
+	} else if id := in.event.TaskID(); id != "" {
+		e := in.event
+		switch e.Type {
+		case "message.posted":
+			err = w.processBoardMessage(in.channel, e)
+		default:
+			var t board.TaskView
+			t, err = rt.client.Task(rt.ctx, id)
+			if err == nil {
+				err = w.processBoardTask(t)
+			}
+		}
+	}
+	if err != nil {
+		rt.failEvent(in.channel, in.event.Cursor)
+		w.logf("Board event %s %s: %v; cursor not advanced; tail will replay", in.channel, in.event.Type, err)
+		return
+	}
+	if err := rt.checkpoint(w.App, in.channel, in.event.Cursor); err != nil {
+		w.logf("Board cursor %s: %v", in.channel, err)
+		return
+	}
+	rt.clearFailure(in.channel, in.event.Cursor)
+}
+
+func (w *watcher) processBoardMessage(channel string, e board.Event) error {
+	if e.Message == nil {
+		return nil
+	}
+	id := e.Message.ID
+	if e.Payload.Re != "" {
+		id = e.Payload.Re
+	}
+	if id == "" {
+		return errors.New("posted event has no message ID")
+	}
+	route, ok := w.board.config.RouteFor(channel)
+	if !ok {
+		return nil
+	}
+	if state := e.Message.Labels["board.task"]; state != "" {
+		t, err := w.board.client.Task(context.Background(), id)
+		if err != nil {
+			return err
+		}
+		return w.processBoardTask(t)
+	}
+	if route.Role != "lead" || e.Payload.Re != "" {
+		if r := w.bindingByThread(id); r != nil && r.Str("board_profile") == e.Payload.By.Profile {
+			return nil
+		}
+		return w.notifyBoardConversation(id)
+	}
+	if e.Payload.By.Profile != "" {
+		// A Lead's own new root never creates a second Lead conversation.
+		if r := w.bindingByThread(id); r != nil && r.Str("board_profile") == e.Payload.By.Profile {
+			return nil
+		}
+	}
+	return w.ensureLead(id, "")
+}
+
+func (w *watcher) processBoardTask(t board.TaskView) error {
+	if t.ID() == "" {
+		return errors.New("task has no root ID")
+	}
+	if _, ok := w.board.config.RouteFor(t.Message.Channel); !ok {
+		return nil
+	}
+	role := w.board.config.Role(t)
+	if role != "lead" && role != "worker" && role != "decision" {
+		return nil
+	}
+	if err := w.syncBoardBinding(t); err != nil {
+		return err
+	}
+	switch role {
+	case "lead":
+		return w.processLeadTask(t)
+	case "worker":
+		return w.processWorkerTask(t)
+	default:
+		return w.processDecisionTask(t)
+	}
+}
+
+func (w *watcher) syncBoardBinding(t board.TaskView) error {
+	r := w.bindingByThread(t.ID())
+	if r == nil {
+		return nil
+	}
+	if err := records.Update(r.File, func(r *records.Record) {
+		r.SetString("board_task_id", t.ID())
+		r.SetString("board_task_state", t.Task.State)
+		r.SetString("board_cleanup", t.Label("cleanup"))
+		r.SetString("board_parent", t.Label("parent"))
+		if t.Label("cleanup") == "" {
+			r.SetString("board_cleanup_prompted", "false")
+		}
+	}); err != nil {
+		return err
+	}
+	current, _ := records.Read(r.File)
+	w.relabel(current, false)
+	return nil
+}
+
+func (w *watcher) bindingByThread(id string) *records.Record {
+	for _, r := range w.workspaces() {
+		if r.Str("board_thread") == id || r.Str("board_task_id") == id {
+			return r
+		}
+	}
+	return nil
+}
+
+func boardFailure(a *App, format string, args ...any) error {
+	err := fmt.Errorf(format, args...)
+	a.logf("%v", err)
+	return err
+}

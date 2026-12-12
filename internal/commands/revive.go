@@ -12,18 +12,18 @@ import (
 	"strings"
 	"time"
 
-	"github.com/vercel-labs/rex-tinyarms/internal/agents"
-	"github.com/vercel-labs/rex-tinyarms/internal/epoch"
-	"github.com/vercel-labs/rex-tinyarms/internal/lock"
-	"github.com/vercel-labs/rex-tinyarms/internal/records"
-	"github.com/vercel-labs/rex-tinyarms/internal/repos"
-	"github.com/vercel-labs/rex-tinyarms/internal/rex"
-	"github.com/vercel-labs/rex-tinyarms/internal/run"
+	"github.com/pcomans/rex-board/internal/agents"
+	"github.com/pcomans/rex-board/internal/epoch"
+	"github.com/pcomans/rex-board/internal/lock"
+	"github.com/pcomans/rex-board/internal/records"
+	"github.com/pcomans/rex-board/internal/repos"
+	"github.com/pcomans/rex-board/internal/rex"
+	"github.com/pcomans/rex-board/internal/run"
 )
 
 // ---------- resuming agents after a restart ----------
 // Rex restores sessions, tabs and panes across a server restart (same IDs,
-// same folders), but each pane comes back as a fresh shell. tinyarms
+// same folders), but each pane comes back as a fresh shell. rex-board
 // remembers which panes were running an agent and, after a restart, offers
 // to resume each one in its pane.
 
@@ -98,13 +98,13 @@ func (a *App) reviveCheck(inst string) {
 }
 
 // sessionSaved says which sessions to save. Tests restrict this with
-// TINYARMS_ONLY_SESSIONS=<prefix>; otherwise test sessions (tinyarms-test-*)
+// REX_BOARD_ONLY_SESSIONS=<prefix>; otherwise test sessions (rex-board-test-*)
 // are skipped.
 func sessionSaved(label string) bool {
-	if only := os.Getenv("TINYARMS_ONLY_SESSIONS"); only != "" {
+	if only := os.Getenv("REX_BOARD_ONLY_SESSIONS"); only != "" {
 		return strings.HasPrefix(label, only)
 	}
-	return !strings.HasPrefix(label, "tinyarms-test-")
+	return !strings.HasPrefix(label, "rex-board-test-")
 }
 
 // processes is the machine's process table: each process's children and
@@ -230,7 +230,7 @@ func (a *App) snapshotOnce(t *tabs) {
 						conv = &c
 					}
 					tab, _, _ := strings.Cut(w.Label, " · ")
-					tab = strings.TrimPrefix(tab, tabMark+" ")
+					tab = trimWorkspaceMark(tab)
 					panes = append(panes, pane{s.ID, b.ID, s.Label + " / " + tab, p.Cwd(), name, conv})
 				}
 			}
@@ -337,7 +337,7 @@ func (a *App) Revive(args []string) Status {
 		if err := writePanes(file, saved); err != nil {
 			return failure(err)
 		}
-		infof("Run 'tinyarms revive' to try the rest again.")
+		infof("Run 'rex-board revive' to try the rest again.")
 		return shown
 	}
 	if file == a.revive() || file == a.declined() {
@@ -358,7 +358,7 @@ func (a *App) RevivePrompt() Status {
 		if !exists(a.revive()) {
 			return Status{}
 		}
-		sid := os.Getenv("TINYARMS_PROMPT_SESSION")
+		sid := os.Getenv("REX_BOARD_PROMPT_SESSION")
 		if sid == "" {
 			if sessions, _ := a.rex.Sessions(); len(sessions) > 0 {
 				sid = sessions[len(sessions)-1].ID
@@ -366,15 +366,15 @@ func (a *App) RevivePrompt() Status {
 		}
 		if sid != "" {
 			if view, _ := a.rex.SessionView(sid); view.ActiveWindowID != "" {
-				// Popups start with Rex's environment; carry tinyarms's own settings over.
+				// Popups start with Rex's environment; carry rex-board's own settings over.
 				cmd := []string{"env"}
 				for _, e := range os.Environ() {
-					if strings.HasPrefix(e, "TINYARMS_") && !strings.HasPrefix(e, "TINYARMS_PROMPT_SESSION=") {
+					if strings.HasPrefix(e, "REX_BOARD_") && !strings.HasPrefix(e, "REX_BOARD_PROMPT_SESSION=") {
 						cmd = append(cmd, e)
 					}
 				}
-				cmd = append(cmd, "TINYARMS_HOME="+a.ws, a.self, "ui", "revive")
-				l := rex.Shell(view.ActiveWindowID, []float64{0.15, 0.15, 0.7, 0.6}, "tinyarms revive", a.home, cmd)
+				cmd = append(cmd, "REX_BOARD_HOME="+a.ws, a.self, "ui", "revive")
+				l := rex.Shell(view.ActiveWindowID, []float64{0.15, 0.15, 0.7, 0.6}, "rex-board revive", a.home, cmd)
 				l.Focus = true // you were asked to answer
 				if _, ok := a.rex.OpenLayer(sid, l); ok {
 					return Status{}
@@ -421,7 +421,7 @@ func (a *App) ReviveUI() Status {
 	// question shows in the Activity sidebar and as a notification, wherever
 	// it opened.
 	msg := base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("Resume %d coding agents after the restart?", n)))
-	fmt.Printf("\x1b]7501;state=blocked:kind=question:app=tinyarms:msg=%s\x1b\\", msg)
+	fmt.Printf("\x1b]7501;state=blocked:kind=question:app=rex-board:msg=%s\x1b\\", msg)
 	at := strings.Replace(strings.Replace(saved.SavedAt, "T", " ", 1), "Z", " UTC", 1)
 	fmt.Printf("Rex restarted. Coding agents were running in these panes (saved %s):\n\n", at)
 	for _, p := range saved.Panes {
@@ -436,7 +436,7 @@ func (a *App) ReviveUI() Status {
 		if err := os.Rename(a.revive(), a.declined()); err != nil {
 			return failure(err)
 		}
-		info("Not resumed. Run 'tinyarms revive' to resume them later.")
+		info("Not resumed. Run 'rex-board revive' to resume them later.")
 		return Status{}
 	}
 	return a.Revive([]string{a.revive()})

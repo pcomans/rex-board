@@ -59,7 +59,7 @@
           "blocks": [
             {
               "block_id": "block:01a241b8-b1c5-701f-be96-5dbf5779c077",
-              "label": "tinyarms revive",
+              "label": "rex-board revive",
               "creator_name": "com.superlogical.terminal",
               "flavor": "com.superlogical.terminal.shell",
               "host_id": "c50b7362-1333-4f53-80c3-851cfee6f6f8",
@@ -88,7 +88,7 @@
           "blocks": [
             {
               "block_id": "block:01a241bb-0f94-7ea2-b6aa-d0d498b820e8",
-              "label": "tinyarms revive",
+              "label": "rex-board revive",
               "creator_name": "com.superlogical.terminal",
               "flavor": "com.superlogical.terminal.shell",
               "host_id": "c50b7362-1333-4f53-80c3-851cfee6f6f8"
@@ -116,7 +116,7 @@
           "blocks": [
             {
               "block_id": "block:01a241bb-23dc-78b6-a4f2-a611e7411faa",
-              "label": "tinyarms revive",
+              "label": "rex-board revive",
               "creator_name": "com.superlogical.terminal",
               "flavor": "com.superlogical.terminal.shell",
               "host_id": "c50b7362-1333-4f53-80c3-851cfee6f6f8"

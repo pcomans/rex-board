@@ -6,13 +6,13 @@ import (
 	"strings"
 )
 
-// Version is tinyarms's version and commit as Go stamped them into the
-// build: "tinyarms v0.1.0 (abc1234)", with ", dirty" if the build had
+// Version is rex-board's version and commit as Go stamped them into the
+// build: "rex-board v0.1.0 (abc1234)", with ", dirty" if the build had
 // uncommitted changes. Between tags the version is a pseudo-version.
 func Version() string {
 	info, ok := debug.ReadBuildInfo()
 	if !ok {
-		return "tinyarms (unknown version)"
+		return "rex-board (unknown version)"
 	}
 	return version(info)
 }
@@ -34,11 +34,11 @@ func version(info *debug.BuildInfo) string {
 	}
 	switch {
 	case rev != "" && dirty:
-		return fmt.Sprintf("tinyarms %s (%s, dirty)", v, rev)
+		return fmt.Sprintf("rex-board %s (%s, dirty)", v, rev)
 	case rev != "":
-		return fmt.Sprintf("tinyarms %s (%s)", v, rev)
+		return fmt.Sprintf("rex-board %s (%s)", v, rev)
 	}
-	return "tinyarms " + v
+	return "rex-board " + v
 }
 
 // showVersion puts the version, dimmed, at the top of a panel.

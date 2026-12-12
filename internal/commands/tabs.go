@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"os"
 
-	"github.com/vercel-labs/rex-tinyarms/internal/records"
-	"github.com/vercel-labs/rex-tinyarms/internal/rex"
+	"github.com/pcomans/rex-board/internal/records"
+	"github.com/pcomans/rex-board/internal/rex"
 )
 
 // Each repo has one Rex session, labeled with the repo's name. Each
@@ -39,7 +39,7 @@ func (a *App) setRepoSession(repo, sid string) error {
 func (a *App) openWorkspace(repo, name, dir string, command []string) (sid, wid string, ok bool) {
 	// Keep the tab when the agent exits (Ctrl-C, /exit, a crash): drop into a
 	// shell in the workspace instead, so only the user closes the tab.
-	cmd := append([]string{"sh", "-c", `"$@"; exec "${SHELL:-/bin/zsh}" -l`, "tinyarms-agent"}, command...)
+	cmd := append([]string{"sh", "-c", `"$@"; exec "${SHELL:-/bin/zsh}" -l`, "rex-board-agent"}, command...)
 	if sid = a.repoSession(repo); sid != "" {
 		wid, ok = a.rex.NewWindow(sid, tabMark+" "+name, dir, cmd)
 		return sid, wid, ok
@@ -48,7 +48,7 @@ func (a *App) openWorkspace(repo, name, dir string, command []string) (sid, wid 
 		return "", "", false
 	}
 	if err := a.setRepoSession(repo, sid); err != nil {
-		warnf("tinyarms: can't note %s's session, so its next workspace gets another: %v", a.repoLabel(repo), err)
+		warnf("rex-board: can't note %s's session, so its next workspace gets another: %v", a.repoLabel(repo), err)
 	}
 	return sid, wid, true
 }
@@ -92,9 +92,9 @@ func closeDecision(listed bool, wid string, windows []rex.Window, windowsOK bool
 
 // closeWorkspace closes a workspace's tab, and its repo session once no tabs
 // are left.
-func (a *App) closeWorkspace(sid, wid string) {
+func (a *App) closeWorkspace(sid, wid string) bool {
 	if sid == "" {
-		return
+		return false
 	}
 	sessions, ok := a.rex.Sessions()
 	listed := ok && rex.Listed(sessions, sid)
@@ -105,14 +105,16 @@ func (a *App) closeWorkspace(sid, wid string) {
 	}
 	switch closeDecision(listed, wid, windows, windowsOK) {
 	case closeTab:
-		a.rex.CloseWindow(sid, wid)
+		return a.rex.CloseWindow(sid, wid)
 	case closeSession:
-		a.rex.KillSession(sid)
+		return a.rex.KillSession(sid)
+	default:
+		return false
 	}
 }
 
 // selectSession switches the app to the new tab. Inside a palette popup, it
-// hands the tab to the waiting palette action (see tinyarms.lua), which may
+// hands the tab to the waiting palette action (see rex-board.lua), which may
 // switch the app without Remote Control. Otherwise it tries directly, which
 // needs Remote Control.
 func (a *App) selectSession(sid, wid, name string) {
@@ -122,7 +124,7 @@ func (a *App) selectSession(sid, wid, name string) {
 			err = records.WriteFile(result, append(b, '\n'))
 		}
 		if err != nil {
-			warnf("tinyarms: can't hand the tab to the palette: %v", err)
+			warnf("rex-board: can't hand the tab to the palette: %v", err)
 			return
 		}
 		a.jumped = true

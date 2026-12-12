@@ -1,4 +1,4 @@
-// Package commands is tinyarms' commands: workspaces (new, archive,
+// Package commands is rex-board' commands: workspaces (new, archive,
 // restore, forget, list), repos, and the background jobs that keep tab
 // labels, closed tabs, the list of running agents and subagent panes up to
 // date.
@@ -16,25 +16,49 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/vercel-labs/rex-tinyarms/internal/agents"
-	"github.com/vercel-labs/rex-tinyarms/internal/epoch"
-	"github.com/vercel-labs/rex-tinyarms/internal/lock"
-	"github.com/vercel-labs/rex-tinyarms/internal/repos"
-	"github.com/vercel-labs/rex-tinyarms/internal/rex"
+	"github.com/pcomans/rex-board/internal/agents"
+	"github.com/pcomans/rex-board/internal/board"
+	"github.com/pcomans/rex-board/internal/epoch"
+	"github.com/pcomans/rex-board/internal/lock"
+	"github.com/pcomans/rex-board/internal/records"
+	"github.com/pcomans/rex-board/internal/repos"
+	"github.com/pcomans/rex-board/internal/rex"
 )
 
-// Workspace tabs are labeled "⎇ name", or "⎇ name · PR#123 open", to set
-// them apart from your own tabs.
+// Workspace tabs are labeled with Board state or conversation icons, an
+// optional PR badge, and the task's display name.
 const (
-	tabMark   = "⎇"
+	tabMark   = "●"
 	staleMark = "🕒" // ends the label of a tab with no recent activity
 )
 
-// paths are the files and folders tinyarms uses.
+// workspaceMark is the task's Board state, or the ordinary worktree mark.
+func workspaceMark(r *records.Record) string {
+	if r.Str("board_cleanup") == "delete" {
+		return board.CleanupMark
+	}
+	if m := board.Mark(r.Str("board_task_state")); m != "" {
+		return m
+	}
+	return tabMark
+}
+
+// trimWorkspaceMark drops the renderer's prefix, whichever task state was
+// shown when the user renamed the tab. It never treats task state as a name.
+func trimWorkspaceMark(label string) string {
+	for _, m := range append(board.KnownMarks(), tabMark) {
+		if rest, ok := strings.CutPrefix(label, m+" "); ok {
+			return rest
+		}
+	}
+	return label
+}
+
+// paths are the files and folders rex-board uses.
 type paths struct {
 	self   string // this program, for the processes it starts
 	home   string
-	ws     string // where workspaces live: $TINYARMS_HOME
+	ws     string // where workspaces live: $REX_BOARD_HOME
 	state  string // workspace records and the background jobs' files
 	repos  string // the picker's repos, one folder per line
 	spares string // ready checkouts
@@ -49,17 +73,19 @@ func (p paths) declined() string { return p.state + "/revive.declined.json" }
 func (p paths) sessions() string { return p.state + "/sessions" } // each repo's session id, by repo key
 func (p paths) log() string      { return p.state + "/reconcile.log" }
 
-// App is one run of tinyarms: its folders, the Rex it talks to, and the
+// App is one run of rex-board: its folders, the Rex it talks to, and the
 // terminal it asks questions on.
 type App struct {
 	paths
 	rex      *rex.Rex
-	git      string // the git that checks for unsaved work ($TINYARMS_GIT: tests point it at failing stubs)
+	git      string // the git that checks for unsaved work ($REX_BOARD_GIT: tests point it at failing stubs)
 	gh       string
 	in       *bufio.Reader
 	held     []*lock.Lock // background job locks, held until the process ends
 	jumped   bool         // a new tab was handed to the waiting palette action
 	critical atomic.Bool  // New is making a workspace, and handles signals itself
+	board    *boardRuntime
+	agentEnv []string // Board context for a newly opened managed agent
 }
 
 // Load reads the settings from the environment and makes the state folder.
@@ -76,23 +102,34 @@ func Load(background bool) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	ws := env("TINYARMS_HOME", home+"/rex-workspaces")
+	ws := env("REX_BOARD_HOME", home+"/rex-workspaces")
 	a := &App{
 		paths: paths{
 			self:   self,
 			home:   home,
 			ws:     ws,
-			state:  ws + "/.tinyarms",
-			repos:  ws + "/.tinyarms/repos",
+			state:  ws + "/.rex-board",
+			repos:  ws + "/.rex-board/repos",
 			spares: ws + "/.spares",
 			claude: env("CLAUDE_CONFIG_DIR", home+"/.claude"),
 			fx:     env("FX_HOME", home+"/.fx"),
-			agents: env("TINYARMS_AGENTS_FILE", env("XDG_CONFIG_HOME", home+"/.config")+"/tinyarms/agents.conf"),
+			agents: env("REX_BOARD_AGENTS_FILE", env("XDG_CONFIG_HOME", home+"/.config")+"/rex-board/agents.conf"),
 		},
 		rex: rex.New(background),
-		git: env("TINYARMS_GIT", "git"),
-		gh:  env("TINYARMS_GH", "gh"),
+		git: env("REX_BOARD_GIT", "git"),
+		gh:  env("REX_BOARD_GH", "gh"),
 		in:  bufio.NewReader(os.Stdin),
+	}
+	if background {
+		path := env("REX_BOARD_CONFIG", env("XDG_CONFIG_HOME", home+"/.config")+"/rex-board/board.json")
+		cfg, ok, err := board.LoadConfig(path)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			a.board = newBoardRuntime(cfg)
+			a.board.client.Vercel = env("REX_BOARD_VERCEL_CLI", "vercel")
+		}
 	}
 	return a, os.MkdirAll(a.state, 0o755)
 }
@@ -116,7 +153,7 @@ func seconds(name string, def float64) time.Duration {
 
 // ---------- how commands end ----------
 
-// A Status is how a command ends: exit Code, after "tinyarms: Msg" on
+// A Status is how a command ends: exit Code, after "rex-board: Msg" on
 // stderr when Msg isn't empty. A refusal ("no workspace named x") is a
 // Status, like success; so is a real failure, once it reaches the command.
 type Status struct {
@@ -138,7 +175,7 @@ func (s Status) Failed() bool { return s.Code != 0 }
 // Report prints the message and returns the exit code.
 func (s Status) Report() int {
 	if s.Msg != "" {
-		fmt.Fprintln(os.Stderr, "tinyarms: "+s.Msg)
+		fmt.Fprintln(os.Stderr, "rex-board: "+s.Msg)
 	}
 	return s.Code
 }
@@ -271,4 +308,13 @@ func (a *App) loadAgents() []agents.Agent { return agents.Load(a.agents) }
 func (a *App) agent(name string) agents.Agent {
 	ag, _ := agents.Find(a.loadAgents(), name)
 	return ag
+}
+
+// managedCommand adds Board identity/context without passing task text through
+// a shell. It is empty for ordinary infrastructure commands.
+func (a *App) managedCommand(command []string) []string {
+	if len(a.agentEnv) == 0 {
+		return command
+	}
+	return append(append([]string{"env"}, a.agentEnv...), command...)
 }

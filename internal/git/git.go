@@ -1,4 +1,4 @@
-// Package git runs the git commands tinyarms needs on repos and workspace
+// Package git runs the git commands rex-board needs on repos and workspace
 // folders.
 package git
 
@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/vercel-labs/rex-tinyarms/internal/run"
+	"github.com/pcomans/rex-board/internal/run"
 )
 
 func cmd(dir string, a []string) *exec.Cmd {
@@ -223,7 +223,7 @@ type Work struct {
 // of either. So do uncommitted changes and unpushed commits. Commits on a
 // branch with no upstream count against origin/<base>; when that's missing,
 // there's nothing to compare against, so it's Unknown. g is the git to run
-// ($TINYARMS_GIT in tests).
+// ($REX_BOARD_GIT in tests).
 func Saved(g, dir, base string) Work {
 	unknown := Work{State: Unknown}
 	op, ok := InProgress(g, dir)

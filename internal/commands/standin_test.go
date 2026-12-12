@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/vercel-labs/rex-tinyarms/internal/records"
-	"github.com/vercel-labs/rex-tinyarms/internal/rex"
+	"github.com/pcomans/rex-board/internal/records"
+	"github.com/pcomans/rex-board/internal/rex"
 )
 
 // A standIn is a Rex for tests: it answers from a table, keyed by the
@@ -51,7 +51,7 @@ func testApp(t *testing.T, s *standIn) *App {
 	ws := t.TempDir()
 	ws, _ = filepath.EvalSymlinks(ws)
 	a := &App{
-		paths: paths{self: "/bin/false", home: t.TempDir(), ws: ws, state: ws + "/.tinyarms", repos: ws + "/.tinyarms/repos",
+		paths: paths{self: "/bin/false", home: t.TempDir(), ws: ws, state: ws + "/.rex-board", repos: ws + "/.rex-board/repos",
 			spares: ws + "/.spares", claude: t.TempDir(), fx: t.TempDir(), agents: t.TempDir() + "/agents.conf"},
 		rex: s.rex(),
 		git: "git",
@@ -61,7 +61,8 @@ func testApp(t *testing.T, s *standIn) *App {
 	if err := os.MkdirAll(a.state, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("TINYARMS_CONFIRM_SECONDS", "0")
+	t.Setenv("REX_BOARD_CONFIRM_SECONDS", "0")
+	t.Setenv("REX_BOARD_STALE_DAYS", "3") // exercise the internal activity logic; production defaults off
 	t.Setenv("WS_RESULT", "")
 	return a
 }

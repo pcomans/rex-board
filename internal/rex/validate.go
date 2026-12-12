@@ -6,7 +6,7 @@ import (
 	"slices"
 )
 
-// Every answer and event tinyarms acts on is decoded once, here, into one
+// Every answer and event rex-board acts on is decoded once, here, into one
 // of this package's types, and is invalid if a field a decision depends on
 // is missing, null or of another type. An invalid answer is no answer
 // (ok is false), and an invalid event is skipped: neither is ever acted on.
@@ -52,7 +52,7 @@ func (v *View) UnmarshalJSON(b []byte) error {
 }
 
 // A window's label isn't required: the server may leave it out, and a tab
-// without one is one tinyarms leaves alone.
+// without one is one rex-board leaves alone.
 func (w *Window) UnmarshalJSON(b []byte) error {
 	type plain Window
 	_, err := decodeRequired(b, (*plain)(w), "window_id", "layers")
@@ -106,7 +106,7 @@ type eventOutcome int
 
 const (
 	eventOK      eventOutcome = iota
-	eventUnknown              // a type tinyarms doesn't follow, skipped
+	eventUnknown              // a type rex-board doesn't follow, skipped
 	eventInvalid              // a type it follows, but malformed: skipped and logged
 )
 

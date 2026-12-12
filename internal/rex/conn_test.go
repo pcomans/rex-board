@@ -160,7 +160,7 @@ func TestConnectionEnd(t *testing.T) {
 }
 
 // Events arrive decoded and in order. A malformed one is skipped and
-// reported once per type; types tinyarms doesn't follow are skipped
+// reported once per type; types rex-board doesn't follow are skipped
 // quietly.
 func TestFollowEvents(t *testing.T) {
 	s := newStandIn(t)

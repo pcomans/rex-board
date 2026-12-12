@@ -1,6 +1,6 @@
-# tinyarms: notes for agents
+# rex-board: notes for agents
 
-tinyarms runs coding agents side by side in Rex: one tab, folder (a git
+rex-board runs coding agents side by side in Rex: one tab, folder (a git
 worktree) and branch per task, plus background jobs that keep tab labels,
 closed tabs, the list of running agents and subagent panes up to date. It
 reads other coding agents' files (Claude Code, fx, and others), and the
@@ -16,11 +16,12 @@ CPU.
    "close a tab" into "kill the session". Branches are never deleted, and
    unsaved work gets a WIP commit before a folder is removed.
 
-2. **Tests never touch the user's real setup.** Use temp folders, a stand-in
-   Rex wherever the test doesn't need the real one, and stand-in agents, never
-   real ones (they call a model and cost tokens). Clean up even when a run is
-   interrupted: Rex allows 64 sessions, and leftover test sessions fill it.
-   Only a small, clearly labeled smoke suite runs against the real Rex.
+2. **Tests isolate their repos and clean up.** Use temp folders, a stand-in
+   Rex wherever the test doesn't need the real one, and real coding agents,
+   never fabricated agent executables. Validate command arguments against the
+   agent's schema and use an affordable model for a small, opt-in live smoke.
+   Clean up even when a run is interrupted: Rex allows 64 sessions, and
+   leftover test sessions fill it. Only the opt-in smoke uses real Board/Rex.
 
 3. **Test with real data and real agents before calling it done.** Fixtures
    are copied from real files, not written from memory. Every agent
@@ -44,7 +45,7 @@ CPU.
    built on activity must not reset because a session was merely opened.
 
 7. **The user owns focus and the screen.** Never take focus or cover the
-   user's work uninvited. UI that tinyarms opens on its own starts minimized.
+   user's work uninvited. UI that rex-board opens on its own starts minimized.
 
 8. **Background processes behave.** One copy each, held by a kernel lock.
    Never start a Rex server. A settings change takes effect on a config
@@ -63,10 +64,10 @@ CPU.
 
 ## Before you call it done
 
-- `./build.sh` builds `dist/tinyarms`; `gofmt -l .` prints nothing, and
+- `./build.sh` builds `dist/rex-board`; `gofmt -l .` prints nothing, and
   `go vet ./...` and `go test ./internal/...` pass.
-- The full test suite (`go test ./e2e/...`, against `dist/tinyarms` or
-  `$TINYARMS_BIN`) passes, run on the final code, not on code you edited
+- The full test suite (`go test ./e2e/...`, against `dist/rex-board` or
+  `$REX_BOARD_BIN`) passes, run on the final code, not on code you edited
   while it ran.
 - Anything that reads an agent's files was checked against a live run of that
   agent.

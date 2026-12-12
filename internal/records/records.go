@@ -1,6 +1,6 @@
 // Package records keeps one JSON file per workspace in the state folder:
-// $TINYARMS_HOME/.tinyarms/<repo key>--<name>.json. Fields keep their order
-// and any field tinyarms doesn't know stays as it is.
+// $REX_BOARD_HOME/.rex-board/<repo key>--<name>.json. Fields keep their order
+// and any field rex-board doesn't know stays as it is.
 package records
 
 import (
@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/vercel-labs/rex-tinyarms/internal/lock"
+	"github.com/pcomans/rex-board/internal/lock"
 )
 
 // A Record is a workspace's JSON object, in its file's field order.

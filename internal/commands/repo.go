@@ -6,9 +6,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/vercel-labs/rex-tinyarms/internal/git"
-	"github.com/vercel-labs/rex-tinyarms/internal/records"
-	"github.com/vercel-labs/rex-tinyarms/internal/repos"
+	"github.com/pcomans/rex-board/internal/git"
+	"github.com/pcomans/rex-board/internal/records"
+	"github.com/pcomans/rex-board/internal/repos"
 )
 
 func (a *App) listRepos() []string { return repos.List(a.repos) }
@@ -61,7 +61,7 @@ func (a *App) findRepo(want string) (string, Status) {
 		}
 		return "", refuse("more than one repo is named '%s'; use its key: %s", orig, strings.Join(keys, ", "))
 	}
-	return "", refuse("no repo '%s' in the picker (see 'tinyarms repo ls'); add it with: tinyarms repo add PATH", orig)
+	return "", refuse("no repo '%s' in the picker (see 'rex-board repo ls'); add it with: rex-board repo add PATH", orig)
 }
 
 // addRepo adds a folder's repo to the picker and returns the repo's main
@@ -76,7 +76,7 @@ func (a *App) addRepo(folder string) (string, Status) {
 		return "", refuse("%s isn't inside a git repo", folder)
 	}
 	if !git.HasOrigin(repo) {
-		warnf("tinyarms: warning: %s has no 'origin' remote, so New Workspace can't fetch it", filepath.Base(repo))
+		warnf("rex-board: warning: %s has no 'origin' remote, so New Workspace can't fetch it", filepath.Base(repo))
 	}
 	known := false
 	for _, r := range a.listRepos() {
@@ -94,7 +94,7 @@ func (a *App) addRepo(folder string) (string, Status) {
 	return repo, Status{}
 }
 
-// Repo is `tinyarms repo add|rm|ls`.
+// Repo is `rex-board repo add|rm|ls`.
 func (a *App) Repo(args []string) Status {
 	sub := "ls"
 	if len(args) > 0 {
@@ -103,7 +103,7 @@ func (a *App) Repo(args []string) Status {
 	switch sub {
 	case "add":
 		if len(args) == 0 {
-			return refuse("usage: tinyarms repo add PATH...")
+			return refuse("usage: rex-board repo add PATH...")
 		}
 		for _, p := range args {
 			if _, st := a.addRepo(p); st.Failed() {
@@ -112,7 +112,7 @@ func (a *App) Repo(args []string) Status {
 		}
 	case "rm", "remove":
 		if len(args) != 1 {
-			return refuse("usage: tinyarms repo rm KEY|NAME|PATH")
+			return refuse("usage: rex-board repo rm KEY|NAME|PATH")
 		}
 		target, st := a.findRepo(args[0])
 		if st.Failed() {

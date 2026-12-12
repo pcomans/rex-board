@@ -13,15 +13,15 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/vercel-labs/rex-tinyarms/internal/agents"
-	"github.com/vercel-labs/rex-tinyarms/internal/epoch"
-	"github.com/vercel-labs/rex-tinyarms/internal/git"
-	"github.com/vercel-labs/rex-tinyarms/internal/records"
-	"github.com/vercel-labs/rex-tinyarms/internal/repos"
-	"github.com/vercel-labs/rex-tinyarms/internal/run"
+	"github.com/pcomans/rex-board/internal/agents"
+	"github.com/pcomans/rex-board/internal/epoch"
+	"github.com/pcomans/rex-board/internal/git"
+	"github.com/pcomans/rex-board/internal/records"
+	"github.com/pcomans/rex-board/internal/repos"
+	"github.com/pcomans/rex-board/internal/run"
 )
 
-// New is `tinyarms new [REPO] [NAME|BRANCH|PR-URL] [--agent NAME] [--prompt TEXT]`.
+// New is `rex-board new [REPO] [NAME|BRANCH|PR-URL] [--agent NAME] [--prompt TEXT]`.
 func (a *App) New(args []string) Status {
 	agentChoice, prompt := "", ""
 	var pos []string
@@ -114,7 +114,7 @@ func (a *App) newFromPR(url, agentChoice, prompt string) Status {
 	owner, ghRepo, number := repos.PRParts(url)
 	repo, ok := a.repoForGitHub(owner, ghRepo)
 	if !ok {
-		return refuse("no repo in the picker has origin github.com/%s/%s; add its folder with: tinyarms repo add PATH", owner, ghRepo)
+		return refuse("no repo in the picker has origin github.com/%s/%s; add its folder with: rex-board repo add PATH", owner, ghRepo)
 	}
 	cmd := exec.Command(a.gh, "pr", "view", number, "--repo", owner+"/"+ghRepo,
 		"--json", "number,title,state,headRefName,baseRefName,isCrossRepository")
@@ -128,7 +128,7 @@ func (a *App) newFromPR(url, agentChoice, prompt string) Status {
 		return refuse("couldn't look up %s with gh", url)
 	}
 	if *pr.IsCrossRepository {
-		return refuse("PR #%s comes from a fork, which tinyarms doesn't check out; use gh pr checkout %s in a workspace", number, number)
+		return refuse("PR #%s comes from a fork, which rex-board doesn't check out; use gh pr checkout %s in a workspace", number, number)
 	}
 	infof("PR #%s: %s (%s)", number, pr.Title, pr.HeadRefName)
 	return a.openBranchWorkspace(repo, pr.HeadRefName, pr.BaseRefName, agentChoice, number, prompt)
@@ -171,7 +171,7 @@ func (a *App) pickAgent(name string) (string, Status) {
 // named after the branch. A prompt is the new agent's first message.
 func (a *App) openBranchWorkspace(repo, branch, base, agentChoice, pr, prompt string) Status {
 	for _, r := range a.workspaces() {
-		if r.Str("repo") != repo || r.Str("branch") != branch {
+		if r.Str("status") == "pending" || r.Str("repo") != repo || r.Str("branch") != branch {
 			continue
 		}
 		ws := r.Str("name")
@@ -194,18 +194,23 @@ func (a *App) openBranchWorkspace(repo, branch, base, agentChoice, pr, prompt st
 	name := repos.Slugify(strings.ReplaceAll(branch, "/", "-"))
 	dir := a.ws + "/" + a.repoKey(repo) + "/" + name
 	sf := a.stateFile(repo, name)
+	var pendingBoard *records.Record
 	if exists(dir) {
 		return refuse("%s already exists", dir)
 	}
 	if exists(sf) {
-		return refuse("a workspace named '%s' already exists for %s (archived? try 'tinyarms restore %s')", name, filepath.Base(repo), name)
+		previous, readable := records.Read(sf)
+		if !readable || previous.Str("status") != "pending" || previous.Str("board_task_id") == "" {
+			return refuse("a workspace named '%s' already exists for %s", name, filepath.Base(repo))
+		}
+		pendingBoard = previous
 	}
 
 	agentName, st := a.pickAgent(agentChoice)
 	if st.Failed() {
 		return st
 	}
-	start := agents.Words(a.agent(agentName).Start)
+	start := a.managedCommand(agents.Words(a.agent(agentName).Start))
 	if prompt != "" {
 		if len(start) == 0 {
 			return refuse("%s has no agent to send the prompt to", agentName)
@@ -237,7 +242,7 @@ func (a *App) openBranchWorkspace(repo, branch, base, agentChoice, pr, prompt st
 
 	// If any step below fails or is interrupted, remove the folder, the tab
 	// and the record, so a retry doesn't trip over a half-made workspace. The
-	// branch stays: tinyarms never deletes a branch.
+	// branch stays: rex-board never deletes a branch.
 	sigs := make(chan os.Signal, 1)
 	a.critical.Store(true)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
@@ -295,17 +300,21 @@ func (a *App) openBranchWorkspace(repo, branch, base, agentChoice, pr, prompt st
 		if opened {
 			a.closeWorkspace(sid, wid)
 		}
-		if err := os.Remove(sf); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			warnf("tinyarms: %v", err)
+		if pendingBoard != nil {
+			if err := pendingBoard.Write(); err != nil {
+				warnf("rex-board: preserved no Board binding after failed worktree setup: %v", err)
+			}
+		} else if err := os.Remove(sf); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			warnf("rex-board: %v", err)
 		}
 		removed := !exists(dir) || git.RemoveWorktree(repo, dir)
 		if git.Prune(repo) && removed {
-			warnf("tinyarms: undid the unfinished workspace '%s'", name)
+			warnf("rex-board: undid the unfinished workspace '%s'", name)
 		} else {
-			warnf("tinyarms: couldn't fully undo the unfinished workspace '%s'; check %s", name, a.tilde(dir))
+			warnf("rex-board: couldn't fully undo the unfinished workspace '%s'; check %s", name, a.tilde(dir))
 		}
 		if madeBranch && git.HasBranch(repo, branch) {
-			warnf("tinyarms: left the branch %s in place", branch)
+			warnf("rex-board: left the branch %s in place", branch)
 		}
 		return Status{Code: code}
 	}
@@ -314,6 +323,8 @@ func (a *App) openBranchWorkspace(repo, branch, base, agentChoice, pr, prompt st
 		prNote = " (PR #" + pr + ")"
 	}
 	info("Created " + name + " " + how + prNote)
-	a.selectSession(sid, wid, name)
+	if len(a.agentEnv) == 0 {
+		a.selectSession(sid, wid, name)
+	}
 	return Status{}
 }

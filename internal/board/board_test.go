@@ -1,0 +1,174 @@
+package board
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func validConfig() Config {
+	return Config{URL: "https://example.invalid/api/board", MaxActive: 2, LeaseSeconds: 300, RenewSeconds: 100,
+		Routes: []Route{{Channel: "intake", Role: "lead"}, {Channel: "work", Role: "worker", Repo: "api"}}}
+}
+
+func TestLoadConfigDisabledAndDefaults(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "board.json")
+	if _, ok, err := LoadConfig(path); ok || err != nil {
+		t.Fatalf("missing config: ok=%v err=%v", ok, err)
+	}
+	if err := os.WriteFile(path, []byte(`{"url":"https://example.invalid/api/board","channels":[{"channel":"work","role":"worker"}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c, ok, err := LoadConfig(path)
+	if !ok || err != nil {
+		t.Fatalf("load: %v %v", ok, err)
+	}
+	if c.MaxActive != 2 || c.LeaseSeconds != 300 || c.RenewSeconds != 100 {
+		t.Errorf("defaults: %+v", c)
+	}
+}
+
+func TestConfigRefusesBroadOrUnsafeInput(t *testing.T) {
+	for name, edit := range map[string]func(*Config){
+		"missing URL": func(c *Config) { c.URL = "" },
+		"no channels": func(c *Config) { c.Routes = nil },
+		"prefix":      func(c *Config) { c.Routes[0].Channel = "work/" },
+		"hash prefix": func(c *Config) { c.Routes[0].Channel = "#work" },
+		"duplicate":   func(c *Config) { c.Routes = append(c.Routes, c.Routes[0]) },
+		"bad role":    func(c *Config) { c.Routes[0].Role = "everybody" },
+		"no capacity": func(c *Config) { c.MaxActive = 0 },
+		"long lease":  func(c *Config) { c.LeaseSeconds = 301 },
+		"bad renewal": func(c *Config) { c.RenewSeconds = 300 },
+	} {
+		c := validConfig()
+		edit(&c)
+		if err := c.Validate(); err == nil {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+}
+
+func TestRoutingLabelsOverrideDefaults(t *testing.T) {
+	c := validConfig()
+	c.DefaultRepo = "fallback"
+	var task TaskView
+	task.Message.Channel = "work"
+	task.Message.Labels = map[string]string{"role": "lead", "repo": "web"}
+	if c.Role(task) != "lead" || c.Repo(task) != "web" {
+		t.Errorf("labeled route: role=%s repo=%s", c.Role(task), c.Repo(task))
+	}
+	task.Message.Labels = nil
+	if c.Role(task) != "worker" || c.Repo(task) != "api" {
+		t.Errorf("channel route: role=%s repo=%s", c.Role(task), c.Repo(task))
+	}
+	if _, ok := c.RouteFor("unconfigured"); ok {
+		t.Error("an unconfigured channel matched")
+	}
+}
+
+func TestTaskAndEventJSON(t *testing.T) {
+	var listed TaskView
+	if err := json.Unmarshal([]byte(`{"message":{"id":"msg_opaque","channel":"work"},"task":{"state":"ready","needs":[]}}`), &listed); err != nil {
+		t.Fatal(err)
+	}
+	if listed.ID() != "msg_opaque" || listed.Task.State != "ready" {
+		t.Fatalf("nested task = %+v", listed)
+	}
+	var hosted TaskView
+	if err := json.Unmarshal([]byte(`{"message":{"id":"msg_opaque","labels":{"board.task":"ready"},"task":{"state":"ready"}},"replies":0}`), &hosted); err != nil {
+		t.Fatal(err)
+	}
+	if hosted.ID() != "msg_opaque" || hosted.Task.State != "ready" {
+		t.Fatalf("hosted task = %+v", hosted)
+	}
+	input := `{"task":{"id":"msg_opaque","channel":"work","text":"fix it","labels":{"role":"worker","board.task":"ready"},"by":{"principal":"principal"},"task":{"state":"ready"}},"outcome":"created"}`
+	var answer struct {
+		Task TaskView `json:"task"`
+	}
+	if err := json.Unmarshal([]byte(input), &answer); err != nil {
+		t.Fatal(err)
+	}
+	if answer.Task.ID() != "msg_opaque" || answer.Task.Label("role") != "worker" {
+		t.Errorf("task = %+v", answer.Task)
+	}
+	var e Event
+	if err := json.Unmarshal([]byte(`{"type":"task.claimed","payload":{"id":"msg_opaque","by":{"actor":"actor"}}}`), &e); err != nil {
+		t.Fatal(err)
+	}
+	if e.TaskID() != "msg_opaque" {
+		t.Errorf("event task ID = %q", e.TaskID())
+	}
+}
+
+func TestStateMarks(t *testing.T) {
+	for state, mark := range map[string]string{"waiting": "⏸", "ready": "▷", "claimed": "▶", "blocked": "⚠", "completed": "✓", "failed": "✕", "canceled": "■"} {
+		if got := Mark(state); got != mark {
+			t.Errorf("%s = %q", state, got)
+		}
+	}
+	if Mark("") != "" || Mark("garbage") != "" {
+		t.Error("unknown state has an icon")
+	}
+	if !slices.Contains(KnownMarks(), CleanupMark) {
+		t.Error("cleanup marker isn't recognized by the tab parser")
+	}
+}
+
+func TestClientTaskCalls(t *testing.T) {
+	c := NewClient(validConfig())
+	var calls [][]string
+	c.Run = func(_ context.Context, args ...string) ([]byte, error) {
+		calls = append(calls, append([]string(nil), args...))
+		return []byte(`{"task":{"message":{"id":"msg_opaque","channel":"work"},"task":{"state":"claimed","claim":{"actor":"new-owned-claim","until":"earlier"}}},"claim":{"epoch":1,"until":"later"}}`), nil
+	}
+	claimed, err := c.Claim(context.Background(), "msg_opaque", "worker", 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed.Task.Claim.Actor != "new-owned-claim" || claimed.Task.Claim.Until != "later" {
+		t.Fatalf("claim normalization lost owned claim: %+v", claimed.Task.Claim)
+	}
+	if err := c.Renew(context.Background(), "msg_opaque", "worker", 5*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Release(context.Background(), "msg_opaque", "worker"); err != nil {
+		t.Fatal(err)
+	}
+	want := [][]string{
+		{"tasks", "claim", "msg_opaque", "--as", "worker", "--json", "--lease", "300s"},
+		{"tasks", "renew", "msg_opaque", "--as", "worker", "--json", "--lease", "300s"},
+		{"tasks", "release", "msg_opaque", "--as", "worker", "--json"},
+	}
+	if !reflect.DeepEqual(calls, want) {
+		t.Errorf("calls = %#v", calls)
+	}
+}
+
+func TestClientTasksPages(t *testing.T) {
+	c := NewClient(validConfig())
+	var calls int
+	c.Run = func(_ context.Context, args ...string) ([]byte, error) {
+		calls++
+		if calls == 1 {
+			return []byte(`{"tasks":[` + strings.TrimSuffix(strings.Repeat(`{"message":{"id":"x"},"task":{"state":"ready"}},`, 50), ",") + `],"cursor":"next"}`), nil
+		}
+		found := false
+		for _, a := range args {
+			found = found || a == "next"
+		}
+		if !found {
+			t.Errorf("second page has no cursor: %v", args)
+		}
+		return []byte(`{"tasks":[],"cursor":"next"}`), nil
+	}
+	tasks, err := c.Tasks(context.Background(), "work")
+	if err != nil || len(tasks) != 50 || calls != 2 {
+		t.Errorf("tasks=%d calls=%d err=%v", len(tasks), calls, err)
+	}
+}

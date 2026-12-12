@@ -7,10 +7,10 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/vercel-labs/rex-tinyarms/internal/agents"
-	"github.com/vercel-labs/rex-tinyarms/internal/epoch"
-	"github.com/vercel-labs/rex-tinyarms/internal/git"
-	"github.com/vercel-labs/rex-tinyarms/internal/records"
+	"github.com/pcomans/rex-board/internal/agents"
+	"github.com/pcomans/rex-board/internal/epoch"
+	"github.com/pcomans/rex-board/internal/git"
+	"github.com/pcomans/rex-board/internal/records"
 )
 
 // recordBranch remembers the folder's current branch before it goes away.
@@ -60,7 +60,7 @@ func unsavedSummary(w git.Work) string {
 	return strings.TrimRight(out.String(), "\n")
 }
 
-// Archive is `tinyarms archive [NAME] [--yes]`: save unsaved work as a WIP
+// Archive is `rex-board archive [NAME] [--yes]`: save unsaved work as a WIP
 // commit, remove the folder (keeping the branch), close the tab.
 func (a *App) Archive(args []string) Status {
 	name, yes := "", false
@@ -105,7 +105,7 @@ func (a *App) Archive(args []string) Status {
 				return shown
 			}
 			if changes {
-				short, ok := git.CommitAll(dir, "WIP: archived by tinyarms")
+				short, ok := git.CommitAll(dir, "WIP: archived by rex-board")
 				if !ok {
 					return refuse("WIP commit failed")
 				}
@@ -133,7 +133,7 @@ func (a *App) Archive(args []string) Status {
 	if err != nil {
 		return failure(err)
 	}
-	infof("Archived '%s'. Branch '%s' is kept. Restore with: tinyarms restore %s", wsName, branch, wsName)
+	infof("Archived '%s'. Branch '%s' is kept. Restore with: rex-board restore %s", wsName, branch, wsName)
 	a.closeWorkspace(sid, wid)
 	return Status{}
 }
@@ -174,11 +174,11 @@ func (a *App) pruneDeadRecords() {
 	}
 }
 
-// Forget is `tinyarms forget NAME`: remove an archived workspace's record
+// Forget is `rex-board forget NAME`: remove an archived workspace's record
 // (its branch is untouched).
 func (a *App) Forget(args []string) Status {
 	if len(args) == 0 || args[0] == "" {
-		return refuse("usage: tinyarms forget NAME")
+		return refuse("usage: rex-board forget NAME")
 	}
 	name := args[0]
 	r, st := a.findWS(name)
@@ -247,7 +247,7 @@ func (a *App) pickArchived() (*records.Record, Status) {
 	return byFile[chosen], Status{}
 }
 
-// Restore is `tinyarms restore [NAME]`: recreate an archived workspace and
+// Restore is `rex-board restore [NAME]`: recreate an archived workspace and
 // resume its agent.
 func (a *App) Restore(args []string) Status {
 	var r *records.Record
@@ -286,7 +286,7 @@ func (a *App) Restore(args []string) Status {
 	if name == "" {
 		name = "Claude Code"
 	}
-	cmd := agents.Words(a.agent(name).ResumeCommand(""))
+	cmd := a.managedCommand(agents.Words(a.agent(name).ResumeCommand("")))
 	sid, wid, ok := a.openWorkspace(repo, r.Or("display", "name"), dir, cmd)
 	if !ok {
 		return refuse("couldn't open a Rex tab")
@@ -302,11 +302,13 @@ func (a *App) Restore(args []string) Status {
 		return failure(err)
 	}
 	infof("Restored '%s' at %s", wsName, a.tilde(dir))
-	a.selectSession(sid, wid, wsName)
+	if len(a.agentEnv) == 0 {
+		a.selectSession(sid, wid, wsName)
+	}
 	return Status{}
 }
 
-// List is `tinyarms list`: workspaces, active, closed with unsaved work, or archived.
+// List is `rex-board list`: workspaces, active, closed with unsaved work, or archived.
 func (a *App) List() Status {
 	fmt.Printf("%-28s %-22s %-9s %s\n", "NAME", "REPO", "STATUS", "PATH")
 	for _, r := range a.workspaces() {

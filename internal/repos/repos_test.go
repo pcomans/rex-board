@@ -4,9 +4,9 @@ import "testing"
 
 func TestKey(t *testing.T) {
 	for in, want := range map[string]string{
-		"/Users/me/Vercel/vercel":      "Vercel-vercel",
-		"/Users/me/src/vercel":         "src-vercel",
-		"/private/tmp/tinyarms-e2e.ab": "private-tmp-tinyarms-e2e.ab",
+		"/Users/me/Vercel/vercel":       "Vercel-vercel",
+		"/Users/me/src/vercel":          "src-vercel",
+		"/private/tmp/rex-board-e2e.ab": "private-tmp-rex-board-e2e.ab",
 	} {
 		if got := Key("/Users/me", in); got != want {
 			t.Errorf("Key(%q) = %q, want %q", in, got, want)

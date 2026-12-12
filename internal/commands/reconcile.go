@@ -9,12 +9,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/vercel-labs/rex-tinyarms/internal/epoch"
-	"github.com/vercel-labs/rex-tinyarms/internal/git"
-	"github.com/vercel-labs/rex-tinyarms/internal/records"
-	"github.com/vercel-labs/rex-tinyarms/internal/repos"
-	"github.com/vercel-labs/rex-tinyarms/internal/rex"
-	"github.com/vercel-labs/rex-tinyarms/internal/run"
+	"github.com/pcomans/rex-board/internal/epoch"
+	"github.com/pcomans/rex-board/internal/git"
+	"github.com/pcomans/rex-board/internal/records"
+	"github.com/pcomans/rex-board/internal/repos"
+	"github.com/pcomans/rex-board/internal/rex"
+	"github.com/pcomans/rex-board/internal/run"
 )
 
 // ---------- closed tabs ----------
@@ -159,6 +159,9 @@ func (a *App) reconcileOnce(now *tabs) {
 	}
 	var candidates []*records.Record
 	for _, r := range a.active() {
+		if r.Str("board_role") == "lead" {
+			continue // control folders aren't worktrees; Board owns their lifecycle
+		}
 		if now.state(r.Str("session_id"), r.Str("window_id")) == "gone" {
 			candidates = append(candidates, r)
 		}
@@ -167,7 +170,7 @@ func (a *App) reconcileOnce(now *tabs) {
 		return
 	}
 	// Ask again a little later: one answer isn't enough to delete anything.
-	time.Sleep(seconds("TINYARMS_CONFIRM_SECONDS", 5))
+	time.Sleep(seconds("REX_BOARD_CONFIRM_SECONDS", 5))
 	again := a.readTabs()
 	for _, c := range candidates {
 		r, ok := records.Read(c.File)

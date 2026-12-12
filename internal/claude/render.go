@@ -5,7 +5,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/vercel-labs/rex-tinyarms/internal/view"
+	"github.com/pcomans/rex-board/internal/view"
 )
 
 var (

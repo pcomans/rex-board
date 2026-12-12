@@ -306,11 +306,11 @@ func TestEvents(t *testing.T) {
 	}
 }
 
-// Where $TINYARMS_REX stands in for Rex, a background process never
+// Where $REX_BOARD_REX stands in for Rex, a background process never
 // dials the server: what would answer there sees no connection.
 func TestStandInNeverDials(t *testing.T) {
 	s := newStandIn(t)
-	t.Setenv("TINYARMS_REX", "/usr/bin/false")
+	t.Setenv("REX_BOARD_REX", "/usr/bin/false")
 	r := New(true)
 	if r.OverSocket() {
 		t.Fatal("a background Rex with a stand-in talks over the socket")
@@ -324,7 +324,7 @@ func TestStandInNeverDials(t *testing.T) {
 	if n != 0 {
 		t.Errorf("the server saw %d connections", n)
 	}
-	t.Setenv("TINYARMS_REX", "")
+	t.Setenv("REX_BOARD_REX", "")
 	if !New(true).OverSocket() || New(false).OverSocket() {
 		t.Error("without a stand-in, only a background Rex talks over the socket")
 	}
@@ -333,8 +333,8 @@ func TestStandInNeverDials(t *testing.T) {
 // The config's rex path reaches every process Rex starts, without
 // switching the socket off.
 func TestRexCLIGoesOnPath(t *testing.T) {
-	t.Setenv("TINYARMS_REX", "")
-	t.Setenv("TINYARMS_REX_CLI", "/opt/rex-cli/bin/rex")
+	t.Setenv("REX_BOARD_REX", "")
+	t.Setenv("REX_BOARD_REX_CLI", "/opt/rex-cli/bin/rex")
 	t.Setenv("PATH", "/usr/bin:/bin")
 	FindOnPath(t.TempDir())
 	if p := os.Getenv("PATH"); p != "/opt/rex-cli/bin:/usr/bin:/bin" {

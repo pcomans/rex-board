@@ -1,6 +1,6 @@
 // Package fsevents follows file changes under a folder with macOS's FSEvents:
 // the kernel collects them, so following costs nothing while nothing
-// changes. It's the only part of tinyarms in C.
+// changes. It's the only part of rex-board in C.
 package fsevents
 
 /*
@@ -27,7 +27,7 @@ static FSEventStreamRef follow(uintptr_t handle, const char *path, double latenc
 	                                         latency, kFSEventStreamCreateFlagFileEvents);
 	CFRelease(paths);
 	if (s == NULL) return NULL;
-	FSEventStreamSetDispatchQueue(s, dispatch_queue_create("tinyarms.fsevents", NULL));
+	FSEventStreamSetDispatchQueue(s, dispatch_queue_create("rex-board.fsevents", NULL));
 	if (!FSEventStreamStart(s)) {
 		FSEventStreamInvalidate(s);
 		FSEventStreamRelease(s);

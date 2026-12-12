@@ -1,4 +1,4 @@
-module github.com/vercel-labs/rex-tinyarms
+module github.com/pcomans/rex-board
 
 go 1.25
 

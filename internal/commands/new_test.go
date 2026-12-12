@@ -6,11 +6,37 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/vercel-labs/rex-tinyarms/internal/rex"
+	"github.com/pcomans/rex-board/internal/records"
+	"github.com/pcomans/rex-board/internal/rex"
 )
 
 // A New that fails after making its branch keeps the branch, and the commits
 // the branch gained in the meantime.
+func TestFailedNewPreservesPendingBoardBinding(t *testing.T) {
+	a := testApp(t, &standIn{})
+	if err := os.WriteFile(a.agents, []byte("Shell | zsh | | \n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repo := gitRepo(t)
+	r := records.New(a.stateFile(repo, "half-board"))
+	r.SetString("status", "pending")
+	r.SetString("name", "half-board")
+	r.SetString("board_task_id", "msg_half")
+	r.SetString("board_profile", "worker-1")
+	r.SetString("board_claim_actor", "owned-claim")
+	r.SetString("board_task_state", "claimed")
+	if err := r.Write(); err != nil {
+		t.Fatal(err)
+	}
+	if st := a.openBranchWorkspace(repo, "half-board", "main", "", "", ""); !st.Failed() {
+		t.Fatal("New succeeded without a Rex tab")
+	}
+	current, ok := records.Read(r.File)
+	if !ok || current.Str("board_task_id") != "msg_half" || current.Str("board_claim_actor") != "owned-claim" {
+		t.Fatal("failed New discarded the Board task binding")
+	}
+}
+
 func TestFailedNewKeepsTheBranch(t *testing.T) {
 	a := testApp(t, &standIn{})
 	repo := gitRepo(t)

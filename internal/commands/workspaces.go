@@ -7,10 +7,10 @@ import (
 	"strings"
 
 	fzf "github.com/junegunn/fzf/src"
-	"github.com/vercel-labs/rex-tinyarms/internal/records"
+	"github.com/pcomans/rex-board/internal/records"
 )
 
-// Each workspace has a record: $TINYARMS_HOME/.tinyarms/<repo key>--<name>.json.
+// Each workspace has a record: $REX_BOARD_HOME/.rex-board/<repo key>--<name>.json.
 
 func (a *App) stateFile(repo, name string) string {
 	return a.state + "/" + a.repoKey(repo) + "--" + name + ".json"
@@ -86,7 +86,7 @@ func (a *App) findWS(want string) (*records.Record, Status) {
 			return r, Status{}
 		}
 	}
-	return nil, refuse("not inside a workspace; pass its name (see 'tinyarms list')")
+	return nil, refuse("not inside a workspace; pass its name (see 'rex-board list')")
 }
 
 // fzfPick shows a list with fzf, built in: arrow keys, click to select,

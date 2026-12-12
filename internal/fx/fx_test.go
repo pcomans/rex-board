@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/vercel-labs/rex-tinyarms/internal/lines"
+	"github.com/pcomans/rex-board/internal/lines"
 )
 
 // testdata/log.jsonl is records copied from a real fx 0.0.18 child session
