@@ -15,31 +15,46 @@ import (
 	"github.com/pcomans/rex-board/internal/records"
 )
 
-// boardRuntime owns Board transport and checkpoints. All state changes and Rex
-// actions happen in the watcher's event loop, not in these transport goroutines.
+// The watcher serializes dispatch. Lease supervision runs independently so a
+// slow checkout cannot delay another worker's renewal or expiration.
 type boardRuntime struct {
-	config board.Config
-	client *board.Client
-	input  chan boardInput
-	ctx    context.Context
-	cancel context.CancelFunc
+	config   board.Config
+	identity string
+	client   *board.Client
+	input    chan boardInput
+	ctx      context.Context
+	cancel   context.CancelFunc
 
 	mu          sync.Mutex
 	started     bool
 	tailCancels map[string]context.CancelFunc
 	failed      map[string]string
+	leases      map[string]*leaseGuard
+	retries     map[string]bool
 	wg          sync.WaitGroup
 }
 
 type boardInput struct {
-	channel  string
-	event    board.Event
-	snapshot *board.TaskView
+	channel         string
+	event           board.Event
+	snapshot        *board.TaskView
+	retryID         string
+	capacityChanged bool
+}
+
+func boardIdentity(config board.Config) string {
+	h := sha256.Sum256([]byte(config.URL + "\x00" + config.Scope))
+	return hex.EncodeToString(h[:16])
 }
 
 func newBoardRuntime(config board.Config) *boardRuntime {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &boardRuntime{config: config, client: board.NewClient(config), input: make(chan boardInput, 256), ctx: ctx, cancel: cancel, tailCancels: map[string]context.CancelFunc{}, failed: map[string]string{}}
+	return &boardRuntime{
+		config: config, identity: boardIdentity(config), client: board.NewClient(config),
+		input: make(chan boardInput, 256), ctx: ctx, cancel: cancel,
+		tailCancels: map[string]context.CancelFunc{}, failed: map[string]string{},
+		leases: map[string]*leaseGuard{}, retries: map[string]bool{},
+	}
 }
 
 // Stop cancels and reaps every transport tail; normal service shutdown never
@@ -54,16 +69,30 @@ func (b *boardRuntime) Stop() {
 	b.wg.Wait()
 }
 
+// Records from before Board scoping do not prove which URL or team they
+// belong to. Preserve them and avoid duplicating work for the same root.
+func (w *watcher) newBinding(id string) (*records.Record, error) {
+	file := boardStateFile(w.state, w.board.identity+"\x00"+id)
+	for _, path := range []string{file, boardStateFile(w.state, id)} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("cannot create a second binding for %s: verify existing record %s", id, path)
+		}
+	}
+	r := records.New(file)
+	r.SetString("board_identity", w.board.identity)
+	return r, nil
+}
+
 func (b *boardRuntime) cursorFile(channel string) string {
-	h := sha256.Sum256([]byte(channel))
+	h := sha256.Sum256([]byte(b.identity + "\x00" + channel))
 	return filepath.Join("board", hex.EncodeToString(h[:8])+".cursor")
 }
 
-// Older worker bindings acquire their channel on the next task snapshot.
+// Never adopt an unverified binding from another connection.
 func (b *boardRuntime) routed(r *records.Record) bool {
 	channel := r.Str("board_channel")
 	_, ok := b.config.RouteFor(channel)
-	return channel == "" || ok
+	return ok && r.Str("board_identity") == b.identity
 }
 
 func (b *boardRuntime) checkpoint(a *App, channel, cursor string) error {
@@ -91,6 +120,11 @@ func (b *boardRuntime) Start(a *App) <-chan boardInput {
 		return b.input
 	}
 	b.started = true
+	for _, r := range a.workspaces() {
+		if b.routed(r) && ownsLease(r) {
+			b.startLeaseLocked(a, r)
+		}
+	}
 	for _, route := range b.config.Routes {
 		b.wg.Add(1)
 		go func(channel string) {
@@ -150,6 +184,16 @@ func (b *boardRuntime) follow(a *App, channel string) {
 		tasks, err := b.client.Tasks(ctx, channel)
 		if err != nil {
 			a.logf("Board tasks %s: %v", channel, err)
+			// Keep the original replay point. Never consume newer events
+			// while the baseline task listing is unavailable.
+			cancelTail()
+			<-ended
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(5 * time.Second):
+			}
+			continue
 		} else {
 			a.logf("Board %s: reconciled %d tasks", channel, len(tasks))
 			for i := range tasks {
@@ -223,11 +267,10 @@ func (b *boardRuntime) eventBlocked(channel, cursor string) bool {
 }
 
 func (b *boardRuntime) failEvent(channel, cursor string) {
-	if cursor == "" {
-		return
-	}
 	b.mu.Lock()
-	b.failed[channel] = cursor
+	if cursor != "" {
+		b.failed[channel] = cursor
+	}
 	if cancel := b.tailCancels[channel]; cancel != nil {
 		cancel()
 	}
@@ -246,6 +289,22 @@ func (b *boardRuntime) clearFailure(channel, cursor string) {
 // handler's durable local updates and idempotent dispatch succeed.
 func (w *watcher) handleBoard(in boardInput) {
 	rt := w.board
+	if in.capacityChanged {
+		w.processNextBoardTasks()
+		return
+	}
+	if in.retryID != "" {
+		delete(rt.retries, in.retryID)
+		task, err := rt.client.Task(rt.ctx, in.retryID)
+		if err == nil && task.Message.Channel == in.channel {
+			err = w.processBoardTask(task)
+		}
+		if err != nil {
+			w.logf("Board retry %s: %v", in.retryID, err)
+			rt.retryTask(in.channel, in.retryID)
+		}
+		return
+	}
 	if in.snapshot == nil && in.event.Cursor != "" && rt != nil && rt.eventBlocked(in.channel, in.event.Cursor) {
 		return // no later event may pass a failed effect's cursor
 	}
@@ -324,8 +383,22 @@ func (w *watcher) processBoardMessage(channel string, e board.Event) error {
 	}
 	if route.Role != "lead" || e.Payload.Re != "" {
 		r := w.bindingByThread(id)
-		if r != nil && r.Str("board_profile") == e.Payload.By.Profile {
-			return nil
+		if r != nil && e.Payload.By.Profile != "" && r.Str("board_profile") == e.Payload.By.Profile {
+			author := e.Payload.By.Actor
+			if author == "" {
+				author = e.Message.By.Actor
+			}
+			actor := r.Str("board_claim_actor")
+			if actor == "" && author != "" {
+				var err error
+				actor, err = w.board.client.Actor(w.board.ctx, r.Str("board_profile"))
+				if err != nil {
+					return err
+				}
+			}
+			if author != "" && actor == author {
+				return nil
+			}
 		}
 		// Decisions have no local workspace. Their replies carry the root
 		// ID, but the responsible parent is a label on the root itself.
@@ -340,12 +413,6 @@ func (w *watcher) processBoardMessage(channel string, e board.Event) error {
 			return w.processDecisionTask(t)
 		}
 		return w.notifyBoardConversation(id)
-	}
-	if e.Payload.By.Profile != "" {
-		// A Lead's own new root never creates a second Lead conversation.
-		if r := w.bindingByThread(id); r != nil && r.Str("board_profile") == e.Payload.By.Profile {
-			return nil
-		}
 	}
 	return w.ensureLead(channel, id, "")
 }
@@ -407,7 +474,7 @@ func (w *watcher) bindingByThread(id string) *records.Record {
 		return nil
 	}
 	for _, r := range w.workspaces() {
-		if r.Str("board_thread") == id || r.Str("board_task_id") == id {
+		if w.board != nil && w.board.routed(r) && (r.Str("board_thread") == id || r.Str("board_task_id") == id) {
 			return r
 		}
 	}

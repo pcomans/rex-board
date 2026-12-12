@@ -28,8 +28,17 @@ func (a *App) Start() Status {
 	if err := os.MkdirAll(a.state+"/reload", 0o700); err != nil {
 		return failure(err)
 	}
-	if err := records.WriteFile(a.state+"/reload/config", []byte(a.boardConfigPath())); err != nil {
+	path := a.boardConfigPath()
+	disabled := os.Getenv("REX_BOARD_BACKGROUND") == "0"
+	if disabled {
+		path = ""
+	}
+	if err := records.WriteFile(a.state+"/reload/config", []byte(path)); err != nil {
 		return failure(err)
+	}
+	if disabled {
+		a.stopSubagents()
+		return Status{}
 	}
 	run.Detach(a.self, "watch")
 	if os.Getenv("REX_BOARD_SUBAGENTS") == "1" {

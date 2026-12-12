@@ -71,6 +71,14 @@ The section numbers refer to REQUIREMENTS.md. **Local** includes focused tests a
 | T35 | 4, 14 | Live · Sample idle watcher CPU and child process counts over a measured interval. Inspect failed transport retry timing. | Idle CPU stays well below 1% per background process. No per-task polling, process churn, whole-Board scan or rapid retry loop. |
 | T36 | 4, 15, 16 | Live · Compare pre/post run sessions, processes, temporary directories, test roots and exact grant pairs. Check interrupted cleanup separately. | No new residue. Teardown stops test activity, deletes only its roots, removes deny before owner for verified pairs, and leaves unrelated resources intact. |
 
+## Review regression checks
+
+- T03, T06–T08 and T34. Change the Board URL or scope, invalidate the configuration, then disable background work. Old bindings and cursors stay isolated, old listeners exit and disabled services stop. A failed listing retries before event delivery. An oversized event must release the tail process.
+- T11 and T25. Deliver a reply from another actor with the same profile name and two distinct decision requests during a turn. The reply wakes the Lead and both decisions reach the next prompt once.
+- T15–T17. Advance the source branch after archive and interrupt review startup. Retry at the recorded commit on a separate checkout. During the live run, match the local Lead claim to Board before completion and confirm release after closure.
+- T19–T24 and T32. Delay dispatch, fail a claim, interrupt renewal and request cleanup. A failed claim triggers a fresh task read. Expiry closes only the owned tab, cleanup cannot bypass ownership checks and an old timer cannot close a renewed claim.
+- T22, T24 and T31. Switch branches, close the tab manually, send status from a different pane and leave an editor in the foreground. Preserve the checkout, refuse the wrong branch, ignore unrelated status and leave the editor open.
+
 ## Reporting and release decision
 
 Record one verdict per ID. **Pass** requires all stated outcomes observed. **Fail** requires a concrete mismatch. **Partial** means some outcomes lack evidence. **Blocked** identifies an unmet prerequisite that prevented execution. A skipped test, source reference or unsupported interface alone cannot prove runtime behavior. Include exact test names or observed evidence, the missing step and any safety limits. Report suite success separately from requirements acceptance. Full acceptance requires all cases to pass with verified cleanup.

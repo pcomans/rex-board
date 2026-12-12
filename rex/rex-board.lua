@@ -72,11 +72,9 @@ local function setup(opts)
     run = function(ctx) popup(ctx, "delete") end,
   }
 
-  -- Started only after an explicit local board.json exists. Even then, tails
-  -- cover only that file's exact channels.
-  if opts.background ~= false then
-    rex.exec.start({ bin, "start" }, { detach = true, stdout = false, stderr = false, env = env })
-  end
+  -- The existing lock holder also needs to hear about disablement.
+  env.REX_BOARD_BACKGROUND = opts.background == false and "0" or "1"
+  rex.exec.start({ bin, "start" }, { detach = true, stdout = false, stderr = false, env = env })
 end
 
 local function load_settings()

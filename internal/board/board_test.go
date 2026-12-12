@@ -138,7 +138,7 @@ func TestClientTaskCalls(t *testing.T) {
 	if claimed.Task.Claim.Actor != "new-owned-claim" || claimed.Task.Claim.Until != "later" {
 		t.Fatalf("claim normalization lost owned claim: %+v", claimed.Task.Claim)
 	}
-	if err := c.Renew(context.Background(), "msg_opaque", "worker", claimed.Task.Claim.Actor, 5*time.Minute); err != nil {
+	if _, err := c.Renew(context.Background(), "msg_opaque", "worker", claimed.Task.Claim.Actor, 5*time.Minute); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Release(context.Background(), "msg_opaque", "worker"); err != nil {
@@ -218,9 +218,23 @@ func TestRenewRequiresExactActor(t *testing.T) {
 			task.Task = Task{State: "claimed", Claim: &Claim{Actor: actor, Until: "later"}}
 			return json.Marshal(map[string]TaskView{"task": task})
 		}
-		err := c.Renew(context.Background(), "msg_opaque", "worker", "owner+worker", 5*time.Minute)
+		_, err := c.Renew(context.Background(), "msg_opaque", "worker", "owner+worker", 5*time.Minute)
 		if (err == nil) != (actor == "owner+worker") {
 			t.Errorf("renewal for %q: %v", actor, err)
 		}
+	}
+}
+
+func TestOversizedTailRecordReapsTransport(t *testing.T) {
+	c := NewClient(validConfig())
+	c.Vercel = filepath.Join(t.TempDir(), "transport")
+	if err := os.WriteFile(c.Vercel, []byte("#!/bin/sh\nhead -c 2200000 /dev/zero\nsleep 20\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, done := c.Tail(ctx, "work", "")
+	if err := <-done; err == nil || ctx.Err() != nil {
+		t.Fatalf("oversized record did not stop tail promptly: %v", err)
 	}
 }

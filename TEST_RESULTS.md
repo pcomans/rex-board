@@ -2,7 +2,17 @@
 
 **33 of 36 cases have passing evidence across the baseline and targeted retests.** Full acceptance is still open. T18 needs a live response to inadequate review evidence. T22 needs a reply during a real worker turn and an unexpected exit. T29 needs a Board web view restricted to the synthetic threads.
 
-## PR retest
+## Review follow-up
+
+The [review checks](TEST_PLAN.md#review-regression-checks) supplement the original run. This was a targeted retest. T18, T22 and T29 still need the live evidence described above.
+
+- Formatting, build, vet, internal, CLI and local end-to-end checks passed. An isolated watcher retired its old listener on invalid reload, loaded a valid replacement in the same process and exited when background work was disabled.
+- Using real fx with DeepSeek V4.1 Flash, `TestBoardSmoke` passed in 45.15 seconds. The first workflow run completed both children and closed the parent, then failed because the test expected a closed Lead to retain its claim. The test now compares the active local claim with Board and checks that closure clears it.
+
+- The workflow rerun passed in 87.91 seconds. Separate implementation and review branches both pointed to `ea1dfd2c57f5689b5806ce6bca3d45bbd64f3ea0`. Both checkouts were archived and the parent closed. The watcher used 0.65 CPU seconds during 75.07 seconds of active workflow sampling.
+- Race checks passed for the Board and commands packages. After teardown, all eight synthetic channels had no live roots or matching grants. All ten observed test sessions were gone, with no remaining smoke processes or temporary workspaces.
+
+## Earlier PR retest
 
 The retest targeted the failures from the baseline below. Eight reproduced bugs were fixed. T04 changed by agreement to one shared default. Thread-level harness and model selection is tracked separately in [issue #2](https://github.com/pcomans/rex-board/issues/2).
 

@@ -156,6 +156,7 @@ func TestBoardWorkflowSmoke(t *testing.T) {
 
 	var parent board.TaskView
 	parentDone := false
+	observedClaim := false
 	for !parentDone {
 		if parent.Task.State == "" {
 			if data, err := b.run(ctx, "tasks", workChannel, "--state", "all"); err == nil {
@@ -187,6 +188,15 @@ func TestBoardWorkflowSmoke(t *testing.T) {
 		if json.Unmarshal(out, &parent) != nil || parent.ID() != parentID {
 			failure("parent shape: %s", out)
 		}
+		// A closed binding must release its lease. Compare the live binding
+		// with Board while the parent is actually claimed.
+		if claim := parent.Task.Claim; parent.Task.State == "claimed" && claim != nil {
+			for _, binding := range smokeBindings(root) {
+				if binding.Role == "lead" && binding.TaskID == parentID && binding.Actor == claim.Actor && strings.HasSuffix(binding.Actor, "+"+binding.Profile) {
+					observedClaim = true
+				}
+			}
+		}
 		parentDone = parent.Task.State == "completed"
 		if parentDone {
 			break
@@ -217,7 +227,7 @@ func TestBoardWorkflowSmoke(t *testing.T) {
 	implementation := waitForBinding(ctx, root, impl.ID(), "archived")
 	reviewer := waitForBinding(ctx, root, review.ID(), "archived")
 	lead := waitForBinding(ctx, root, parentID, "closed")
-	if lead.TaskID != parentID || lead.Actor == "" || !strings.HasSuffix(lead.Actor, "+"+lead.Profile) || len(smokeBindings(root)) != 3 {
+	if lead.TaskID != parentID || !observedClaim || lead.Actor != "" || len(smokeBindings(root)) != 3 {
 		failure("expected one promoted, claimed and closed parent: %+v", smokeBindings(root))
 	}
 	if implementation.Branch == "" || reviewer.Branch == "" || reviewer.SourceBranch != implementation.Branch || implementation.Branch == reviewer.Branch || implementation.Path == reviewer.Path {

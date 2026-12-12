@@ -81,6 +81,9 @@ func (a *App) Archive(args []string) Status {
 	}
 
 	if isDir(dir) {
+		if r.Str("board_thread") != "" && !a.boundCheckout(r) {
+			return refuse("cannot verify the task checkout before archival")
+		}
 		if r.Str("board_thread") != "" && dirUse(dir) != "idle" {
 			return refuse("a process may still be using '%s'; checkout retained", wsName)
 		}
@@ -115,8 +118,18 @@ func (a *App) Archive(args []string) Status {
 				infof("Saved WIP commit %s.", short)
 			}
 		}
-		if err := recordBranch(r); err != nil {
-			return refuse("can't note the branch, so nothing was removed: %v", err)
+		if r.Str("board_thread") != "" {
+			commit, branch, ok := git.Head(dir)
+			if !ok || branch == "" || !a.boundCheckout(r) {
+				return refuse("cannot verify the task checkout before archival")
+			}
+			if err := records.Update(r.File, func(current *records.Record) {
+				current.SetString("board_commit", commit)
+			}); err != nil {
+				return failure(err)
+			}
+		} else if err := recordBranch(r); err != nil {
+			return failure(err)
 		}
 		if !git.Shown(repo, "worktree", "remove", dir) {
 			return refuse("git worktree remove failed")
@@ -302,6 +315,9 @@ func (a *App) restore(args []string, freshPrompt string) Status {
 		}
 		command = append(command, freshPrompt)
 	}
+	if r.Str("board_role") == "worker" && (!a.boundCheckout(r) || !validWorkerLease(r.File)) {
+		return refuse("cannot verify the retained checkout or worker lease")
+	}
 	cmd := a.managedCommand(command)
 	sid, wid, ok := a.openWorkspace(repo, r.Or("display", "name"), dir, cmd)
 	if !ok {
@@ -312,6 +328,7 @@ func (a *App) restore(args []string, freshPrompt string) Status {
 		r.SetNull("archived_at")
 		r.SetString("session_id", sid)
 		r.SetString("window_id", wid)
+		r.SetNull("board_block")
 		r.SetString("last_active", epoch.Now())
 	})
 	if err != nil {

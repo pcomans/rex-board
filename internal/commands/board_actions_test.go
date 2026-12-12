@@ -19,12 +19,15 @@ func testBoardWatcher(t *testing.T, s *standIn, max int) (*watcher, *records.Rec
 	t.Helper()
 	a := testApp(t, s)
 	running := workspace(t, a, gitRepo(t), "running", "s9", "w9")
+	running.SetString("board_identity", boardIdentity(board.Config{URL: "https://example.invalid/api/board"}))
+	running.SetString("board_channel", "work")
 	running.SetString("board_thread", "msg_running")
 	running.SetString("board_task_id", "msg_running")
 	running.SetString("board_role", "worker")
 	running.SetString("board_profile", "worker-1")
 	running.SetString("board_task_state", "claimed")
 	running.SetString("board_claim_actor", "claim-before-test")
+	running.SetString("board_until", "2099-01-01T00:00:00Z")
 	running.SetString("board_running", "true")
 	if err := running.Write(); err != nil {
 		t.Fatal(err)
@@ -97,6 +100,7 @@ func TestPostedReplyUsesRootAndSkipsItsOwnAgent(t *testing.T) {
 	e.Type = "message.posted"
 	e.Payload.Re = r.Str("board_thread")
 	e.Payload.By.Profile = "worker-1"
+	e.Payload.By.Actor = r.Str("board_claim_actor")
 	e.Message = &board.Message{ID: "msg_reply", Channel: "work"}
 	if err := w.processBoardMessage("work", e); err != nil {
 		t.Fatal(err)
@@ -131,7 +135,7 @@ func TestClaimThenOpenKeepsIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.board.client.Run = func(_ context.Context, _ ...string) ([]byte, error) {
-		return []byte(`{"task":{"id":"msg_open","channel":"work","labels":{"board.task":"claimed"},"task":{"state":"claimed","claim":{"actor":"owned-actor"}}},"claim":{"actor":"owned-actor"}}`), nil
+		return []byte(`{"task":{"id":"msg_open","channel":"work","labels":{"board.task":"claimed"},"task":{"state":"claimed","claim":{"actor":"owned-actor","until":"2099-01-01T00:00:00Z"}}},"claim":{"actor":"owned-actor","until":"2099-01-01T00:00:00Z"}}`), nil
 	}
 	w.rex = &rex.Rex{Run: func(_ bool, args ...string) ([]byte, bool) {
 		if len(args) > 0 && args[0] == "new" {
@@ -329,6 +333,8 @@ func TestBlockedChildMarksParentPending(t *testing.T) {
 		t.Fatal(err)
 	}
 	parent := workspace(t, w.App, gitRepo(t), "parent", "s-parent", "w-parent")
+	parent.SetString("board_identity", w.board.identity)
+	parent.SetString("board_channel", "work")
 	parent.SetString("board_thread", "msg_parent")
 	parent.SetString("board_task_id", "msg_parent")
 	parent.SetString("board_role", "lead")
@@ -436,7 +442,7 @@ func TestReviewReadyBeforeSourceCompletion(t *testing.T) {
 				t.Fatalf("premature claim: %v", args)
 			}
 			claims++
-			return []byte(`{"task":{"id":"msg_review","channel":"work","task":{"state":"claimed","claim":{"actor":"owned-actor"}}}}`), nil
+			return []byte(`{"task":{"id":"msg_review","channel":"work","task":{"state":"claimed","claim":{"actor":"owned-actor","until":"2099-01-01T00:00:00Z"}}}}`), nil
 		}
 		t.Fatalf("unexpected Board call: %v", args)
 		return nil, nil
@@ -469,7 +475,12 @@ func TestReviewReadyBeforeSourceCompletion(t *testing.T) {
 
 func TestIdleOwnedClaimStillConsumesCapacity(t *testing.T) {
 	w, r := testBoardWatcher(t, &standIn{}, 1)
+	r.SetString("board_block", "pane")
+	w.views["s9"] = rex.View{Windows: []rex.Window{{ID: "w9", Layers: []rex.Layer{{Kind: "tiled", Blocks: []rex.Block{{ID: "pane"}}}}}}}
 	w.boardAgentStatus("s9", "pane", r, rex.Status{State: "idle"})
+	if cur, _ := records.Read(r.File); cur.Str("board_running") != "false" {
+		t.Fatal("idle report was ignored")
+	}
 	if got := w.turnSlotsUsed(); got != 1 {
 		t.Fatalf("idle claim consumed %d slots", got)
 	}

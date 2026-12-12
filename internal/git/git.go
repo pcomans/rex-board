@@ -77,6 +77,11 @@ func ValidBranchName(name string) bool {
 	return ok
 }
 
+// BranchTip resolves a local branch without consulting a remote or a tag.
+func BranchTip(repo, branch string) (string, bool) {
+	return output(repo, "rev-parse", "--verify", "refs/heads/"+branch+"^{commit}")
+}
+
 // HasBranch is true if the repo has the local branch.
 func HasBranch(repo, branch string) bool {
 	return quiet(repo, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)

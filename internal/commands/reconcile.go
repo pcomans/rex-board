@@ -205,6 +205,16 @@ func (a *App) reconcileOnce(now *tabs) {
 // tabClosed keeps or archives a workspace whose tab has closed.
 func (a *App) tabClosed(r *records.Record) error {
 	name, dir, repo := r.Str("name"), r.Str("path"), r.Str("repo")
+	if r.Str("board_role") == "worker" {
+		// A closed terminal is not a completion event. Keep the branch binding
+		// and the checkout until Board authorizes archival or a new turn.
+		return records.Update(r.File, func(cur *records.Record) {
+			closedAt(cur, "closed", epoch.Now())
+			cur.SetString("board_running", "false")
+			cur.SetString("board_reserved", "false")
+			cur.SetString("board_need_resume", "true")
+		})
+	}
 	if err := recordBranch(r); err != nil {
 		return fmt.Errorf("can't note its branch (%v)", err)
 	}

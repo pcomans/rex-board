@@ -165,19 +165,23 @@ func (a *App) boundCheckout(r *records.Record) bool {
 		return false
 	}
 	actual, err := filepath.EvalSymlinks(dir)
-	return err == nil && actual == filepath.Join(root, a.repoKey(repo), name) && r.Str("branch") != "" && git.Holder(repo, r.Str("branch")) == actual
+	if err != nil || actual != filepath.Join(root, a.repoKey(repo), name) || r.Str("branch") == "" || git.Holder(repo, r.Str("branch")) != actual {
+		return false
+	}
+	owner, ok := git.RepoOf(actual)
+	return ok && owner == repo && git.CurrentBranch(actual) == r.Str("branch")
 }
 
 func (a *App) cleanupStillRequested(r *records.Record) bool {
 	cfg, ok, err := board.LoadConfig(a.boardConfigPath())
-	if err != nil || !ok || r.Str("board_task_id") == "" {
+	if err != nil || !ok || r.Str("board_identity") != boardIdentity(cfg) || r.Str("board_task_id") == "" {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	task, err := board.NewClient(cfg).Task(ctx, r.Str("board_task_id"))
 	_, routed := cfg.RouteFor(task.Message.Channel)
-	return err == nil && routed && !task.Message.Deleted && task.Label("cleanup") == "delete"
+	return err == nil && routed && task.Message.Channel == r.Str("board_channel") && !task.Message.Deleted && task.Label("cleanup") == "delete"
 }
 
 func (a *App) markDeleted(r *records.Record) error {

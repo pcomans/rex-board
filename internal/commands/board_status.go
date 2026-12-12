@@ -1,9 +1,21 @@
 package commands
 
 import (
+	"fmt"
+
 	"github.com/pcomans/rex-board/internal/records"
 	"github.com/pcomans/rex-board/internal/rex"
 )
+
+func (w *watcher) verifyDelivery(r *records.Record) error {
+	if r.Str("board_role") == "worker" && !w.boundCheckout(r) {
+		return fmt.Errorf("cannot verify worker checkout")
+	}
+	if (r.Str("board_role") == "worker" || r.Str("board_claim_actor") != "") && !validWorkerLease(r.File) {
+		return fmt.Errorf("lease no longer active")
+	}
+	return nil
+}
 
 // boardAgentStatus tracks in-flight turns, not open tabs or claims. Unknown
 // states leave the conservative prior reservation untouched. Only a known
@@ -11,6 +23,25 @@ import (
 func (w *watcher) boardAgentStatus(sid, bid string, r *records.Record, s rex.Status) {
 	if w.board == nil || !w.board.routed(r) {
 		return
+	}
+	if s.State != "working" && s.State != "idle" && s.State != "done" {
+		return
+	}
+	win, ok := w.window(sid, r.Str("window_id"))
+	blocks := managedBlocks(r, win)
+	if !ok || len(blocks) != 1 || blocks[0] != bid {
+		return
+	}
+	if r.Str("board_block") == "" || r.Str("board_need_prompt") == "true" || w.uncertain[r.File] {
+		name, known := w.foregroundAgent(sid, blocks)
+		if !known || name == "" || name != r.Str("agent") {
+			return
+		}
+		if r.Str("board_block") == "" {
+			if err := records.Update(r.File, func(cur *records.Record) { cur.SetString("board_block", bid) }); err != nil {
+				return
+			}
+		}
 	}
 	delete(w.uncertain, r.File)
 	needPrompt := r.Str("board_need_prompt") == "true"
@@ -20,6 +51,10 @@ func (w *watcher) boardAgentStatus(sid, bid string, r *records.Record, s rex.Sta
 			if err != nil || task.Task.State != "claimed" || task.Task.Claim == nil || task.Task.Claim.Actor == "" || task.Task.Claim.Actor != r.Str("board_claim_actor") {
 				return
 			}
+		}
+		if err := w.verifyDelivery(r); err != nil {
+			w.logf("Board delivery: %v", err)
+			return
 		}
 		if !w.rex.Send(sid, bid, boardWakePrompt(r)+"\r") {
 			w.logf("%s: agent ready, but Board wakeup wasn't taken", r.Str("name"))

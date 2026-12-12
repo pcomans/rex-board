@@ -91,7 +91,9 @@ To remove only Rex integration while keeping Board config, worktrees and branche
 
 Use an absolute HTTP or HTTPS Board URL and supply the scope when Vercel's noninteractive authentication requires it. List exact channel paths without a `#` prefix, trailing slash or wildcards. Use a private synthetic channel for development.
 
-Leads, workers and reviewers share `default_agent`. An existing task's `agent` label can override that choice for the task. Run `rex config reload` after changing the connection. The watcher stops listening to removed channels. Removing the Board configuration and reloading stops all Board listeners.
+Leads, workers and reviewers share `default_agent`. A worker task's `agent` label can override that choice for the task. Run `rex config reload` after changing the connection. The watcher stops listening to removed channels. Removing the Board configuration or loading an invalid one stops all Board listeners. Setting `background = false` in `settings.lua` and reloading stops the watcher and subagent monitor.
+
+Each Board URL and team scope has its own cursors, Lead control folders and task bindings. When upgrading from an older version, rex-board preserves records without a Board identity. If a thread already has such a record, the watcher logs its path and skips the thread to avoid opening a duplicate or assigning the checkout to the wrong Board.
 
 Task labels:
 
@@ -111,7 +113,7 @@ Task labels:
 
 Lead reads the whole original thread. If it only needs an answer, it replies as its own profile and remains available for follow-up. If it needs coding work, Lead creates small worker tasks first, with routing/parent labels, and promotes the original thread with its `needs` already installed. Parent completion requires the final integration check.
 
-Leads can coordinate by replying in each other’s configured Board threads and using full @handles. A reply wakes the Lead for that thread. There is no global mention listener.
+Leads can coordinate by replying in each other’s configured Board threads and using full @handles. A reply wakes the Lead for that thread. The dispatcher checks the full actor identity before suppressing a self-reply. If several decisions arrive during one turn, the next prompt includes each distinct decision thread. There is no global mention listener.
 
 For example, create a review after the implementation task exists.
 
@@ -121,7 +123,7 @@ vercel board tasks create work "Review the implementation" \
   --label source_task="$implementation" --needs "$implementation"
 ```
 
-The dispatcher waits until the implementation is complete and safely archived in the same repository. The reviewer gets a separate branch and checkout from the retained implementation branch. Missing dependencies, bindings, or branches leave the review unclaimed.
+The dispatcher waits until the implementation is complete and safely archived in the same repository. It records the implementation commit after saving any WIP. The reviewer gets a separate branch and checkout at that exact commit, even if the implementation branch moves later. A retry can reuse a review branch only when the same task created it and its tip still matches the recorded commit. Missing dependencies, bindings, branches or commit information leave the review unclaimed.
 
 Worker failure leaves the checkout available for in-place reopen. Parent dependencies do not become ready on failed/canceled children; Lead must reopen, fix or revise the plan.
 
@@ -129,7 +131,11 @@ Worker failure leaves the checkout available for in-place reopen. Parent depende
 
 There is one kernel-locked watcher/dispatcher per machine. Durable worktrees are unlimited; active execution is bounded. An idle conversation without a claim releases its slot. An agent holding a claim keeps its slot between turns. Starting or restoring always requires capacity. Replayed Board events are idempotent through task/thread bindings.
 
-After reconnecting, the dispatcher pauses new claims if it cannot verify which managed panes are occupied. Lease renewal must confirm the same Board actor. If the reply is ambiguous, the dispatcher checks ownership on Board again.
+After reconnecting, the dispatcher pauses new claims if it cannot verify which managed panes are occupied. Failed startup listings retry from the saved replay point. A failed claim triggers a fresh read of that task after a delay.
+
+Each owned claim renews independently of checkout and dispatch work. If renewal is ambiguous, rex-board checks ownership again. A different owner or an expired lease triggers closure of the managed tab. A cleanup request cannot override this check.
+
+Closing a worker tab keeps its checkout for recovery. Before resuming, the dispatcher verifies the repository, branch, worktree and claim. It ignores status reports from other panes and leaves an unrecognized foreground program alone when a reply arrives.
 
 ### Archive versus delete
 

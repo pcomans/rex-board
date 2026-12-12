@@ -16,7 +16,7 @@ func wakePrompt(id string) string {
 
 func boardWakePrompt(r *records.Record) string {
 	prompt := wakePrompt(r.Str("board_thread"))
-	if decision := r.Str("board_decision_notice"); decision != "" {
+	for _, decision := range strings.Fields(r.Str("board_decision_notice")) {
 		prompt += fmt.Sprintf(" Also read decision thread %s with vercel board read %s --json. Verify the owner's answer before resolving it.", decision, decision)
 	}
 	return prompt

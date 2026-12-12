@@ -86,6 +86,7 @@ type App struct {
 	jumped   bool         // a new tab was handed to the waiting palette action
 	critical atomic.Bool  // New is making a workspace, and handles signals itself
 	board    *boardRuntime
+	leaseRex *rex.Rex   // independent connection for expiry while the event loop is busy
 	boardMu  sync.Mutex // serialize transport replacement and signal shutdown
 	agentEnv []string   // Board context for a newly opened managed agent
 }

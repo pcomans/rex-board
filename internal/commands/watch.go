@@ -56,6 +56,7 @@ type watcher struct {
 	recsAt    time.Time           // the state folder's time when recs were read
 	snapDue   <-chan time.Time    // when the snapshot is to be saved, after layout changes
 	reloads   <-chan []string
+	stopping  bool
 	uncertain map[string]bool // managed panes with unknown occupancy on reconnect
 	staleDays float64
 }
@@ -70,12 +71,15 @@ func (a *App) newWatcher() *watcher {
 
 // Watch is the background process. One instance.
 func (a *App) Watch() Status {
-	if a.board != nil {
-		defer a.board.Stop()
-	}
+	defer func() {
+		if a.board != nil {
+			a.board.Stop()
+		}
+	}()
 	if _, ok := a.onlyOne("watch"); !ok {
 		return Status{}
 	}
+	a.leaseRex = a.rex
 	w := a.newWatcher()
 	if err := os.MkdirAll(a.state+"/reload", 0o700); err != nil {
 		return failure(err)
@@ -90,6 +94,7 @@ func (a *App) Watch() Status {
 	if err := writeLine(pidfile, pid); err != nil {
 		return failure(err)
 	}
+	defer os.Remove(pidfile)
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	go func() {
@@ -112,10 +117,11 @@ func (a *App) Watch() Status {
 		// $REX_BOARD_REX stands in for Rex: no events to follow, and the
 		// real server is never dialed. Rounds and file changes go on.
 		w.follow(nil, files)
+		return Status{}
 	}
 	base, last := a.rex, rex.Answered
 	invalid := func(typ string) { a.logf("skipping malformed %s events from Rex", typ) }
-	for {
+	for !w.stopping {
 		c, answer := rex.Follow(invalid)
 		if answer != last {
 			switch answer {
@@ -133,8 +139,12 @@ func (a *App) Watch() Status {
 		w.rex = base.Over(c)
 		w.follow(c.Events, files)
 		c.Close()
+		if w.stopping {
+			break
+		}
 		w.wait(files, 5*time.Second) // a server that drops each connection isn't redialed in a loop
 	}
+	return Status{}
 }
 
 // wait notes file changes for d, while there's no server to tell.
@@ -146,6 +156,9 @@ func (w *watcher) wait(files <-chan []string, d time.Duration) {
 			w.filesChanged(b, false)
 		case <-w.reloads:
 			w.reloadBoard()
+			if w.stopping {
+				return
+			}
 		case <-end:
 			return
 		}
@@ -153,12 +166,24 @@ func (w *watcher) wait(files <-chan []string, d time.Duration) {
 }
 
 func (w *watcher) reloadBoard() {
-	path := readTrim(w.state + "/reload/config")
-	if path == "" {
+	data, err := os.ReadFile(w.state + "/reload/config")
+	if err != nil {
+		w.logf("Board reload: %v", err)
 		return
 	}
-	if err := w.loadBoard(path); err != nil {
+	old := w.board
+	w.stopping = len(data) == 0
+	if err := w.loadBoard(string(data)); err != nil {
 		w.logf("Board disabled on reload: %v", err)
+	}
+	if old != nil {
+		for _, r := range w.workspaces() {
+			if old.routed(r) && ownsLease(r) && (w.board == nil || !w.board.routed(r)) {
+				if err := w.expireLease(r.File, r.Str("board_claim_actor"), r.Str("board_until")); err != nil {
+					w.logf("retiring claim: %v", err)
+				}
+			}
+		}
 	}
 }
 
@@ -172,25 +197,13 @@ func (w *watcher) follow(events <-chan rex.Event, files <-chan []string) {
 	tick := time.NewTicker(roundEvery())
 	defer tick.Stop()
 	var boardFeed <-chan boardInput
-	var renew <-chan time.Time
-	var leases *time.Ticker
 	connect := func() {
-		if leases != nil {
-			leases.Stop()
-		}
-		boardFeed, renew = nil, nil
+		boardFeed = nil
 		if w.board != nil {
 			boardFeed = w.board.Start(w.App)
-			leases = time.NewTicker(time.Duration(w.board.config.RenewSeconds) * time.Second)
-			renew = leases.C
 		}
 	}
 	connect()
-	defer func() {
-		if leases != nil {
-			leases.Stop()
-		}
-	}()
 	for {
 		select {
 		case e, ok := <-events:
@@ -202,11 +215,12 @@ func (w *watcher) follow(events <-chan rex.Event, files <-chan []string) {
 			w.filesChanged(b, true)
 		case <-w.reloads:
 			w.reloadBoard()
+			if w.stopping {
+				return
+			}
 			connect()
 		case in := <-boardFeed:
 			w.handleBoard(in)
-		case <-renew:
-			w.renewBoardClaims()
 		case <-tick.C:
 			w.round()
 		case <-w.snapDue:
@@ -368,10 +382,10 @@ func (w *watcher) resync() {
 		if ok {
 			w.noteActivity(r, agentActive(w.rex, sid, win.Blocks()))
 		}
-		if r.Str("board_thread") == "" || w.board == nil {
+		if w.board == nil || !w.board.routed(r) {
 			continue
 		}
-		name, known := w.foregroundAgent(sid, win.Blocks())
+		name, known := w.foregroundAgent(sid, managedBlocks(r, win))
 		if !known || (name != "" && name != r.Str("agent")) {
 			w.uncertain[r.File] = true
 			continue

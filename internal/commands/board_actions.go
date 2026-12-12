@@ -131,9 +131,13 @@ func (w *watcher) ensureLead(channel, threadID, taskID string) error {
 		return err
 	}
 	name := boardName("lead", "conversation", threadID)
-	key := sha256.Sum256([]byte(channel))
+	key := sha256.Sum256([]byte(w.board.identity + "\x00" + channel))
 	control := filepath.Join(w.state, "control", fmt.Sprintf("%x", key[:10]))
-	r := records.New(boardStateFile(w.state, threadID))
+	r, err := w.newBinding(threadID)
+	if err != nil {
+		w.logf("%v", err)
+		return nil
+	}
 	r.SetString("board_channel", channel)
 	r.SetString("name", name)
 	r.SetString("repo", control)
@@ -179,6 +183,9 @@ func (w *watcher) openLead(r *records.Record, resume bool) error {
 	w.setAgentEnvironment(r)
 	command = w.managedCommand(command)
 	if !resume {
+		if r.Str("board_decision_notice") != "" {
+			prompt += "\n" + boardWakePrompt(r)
+		}
 		command = append(command, prompt)
 	}
 	label := "control"
@@ -197,9 +204,14 @@ func (w *watcher) openLead(r *records.Record, resume bool) error {
 		r.SetString("status", "active")
 		r.SetString("session_id", sid)
 		r.SetString("window_id", wid)
+		r.SetNull("board_block")
 		r.SetString("board_running", fmt.Sprint(!resume))
 		r.SetString("board_reserved", fmt.Sprint(resume))
 		r.SetString("board_need_prompt", fmt.Sprint(resume))
+		if !resume {
+			r.SetNull("board_decision_notice")
+			r.SetString("board_pending_notice", "false")
+		}
 		if resume {
 			r.SetNull("archived_at")
 		}
@@ -208,19 +220,14 @@ func (w *watcher) openLead(r *records.Record, resume bool) error {
 
 func (w *watcher) processWorkerTask(t board.TaskView) error {
 	r := w.bindingByThread(t.ID())
-	if t.Label("cleanup") == "delete" {
-		if r != nil {
-			return w.requestCleanup(r)
-		}
-		return nil
-	}
+	cleanup := t.Label("cleanup") == "delete"
 	var err error
 	switch t.Task.State {
 	case "completed":
 		if r != nil {
 			err = w.archiveCompletedWorker(r)
 		}
-	case "blocked", "failed", "canceled":
+	case "blocked", "failed", "canceled", "waiting":
 		if r != nil {
 			err = w.fenceWorker(r)
 		}
@@ -231,13 +238,18 @@ func (w *watcher) processWorkerTask(t board.TaskView) error {
 				return err
 			}
 		}
-		err = w.startOrResumeWorker(t)
+		if !cleanup {
+			err = w.startOrResumeWorker(t)
+		}
 	case "claimed":
 		if r != nil && r.Str("board_claim_actor") != "" && (t.Task.Claim == nil || t.Task.Claim.Actor != r.Str("board_claim_actor")) {
 			return w.fenceWorker(r)
 		}
 		if r == nil || r.Str("board_claim_actor") == "" {
 			return nil
+		}
+		if cleanup {
+			return w.requestCleanup(r)
 		}
 		if r.Str("status") == "pending" {
 			return w.openWorker(r)
@@ -278,8 +290,12 @@ func (w *watcher) startOrResumeWorker(t board.TaskView) error {
 		if err != nil {
 			return err
 		}
-		name := boardName("task", t.Message.Text, t.ID())
-		r = records.New(boardStateFile(w.state, t.ID()))
+		name := boardName("task", t.Message.Text, w.board.identity+"\x00"+t.ID())
+		r, err = w.newBinding(t.ID())
+		if err != nil {
+			w.logf("%v", err)
+			return nil
+		}
 		r.SetString("name", name)
 		r.SetString("repo", repo)
 		r.SetString("path", w.ws+"/"+w.repoKey(repo)+"/"+name)
@@ -293,6 +309,9 @@ func (w *watcher) startOrResumeWorker(t board.TaskView) error {
 		r.SetString("status", "pending")
 		r.SetString("created_at", epoch.Now())
 	}
+	if r.Str("status") != "pending" && r.Str("status") != "archived" && !w.boundCheckout(r) {
+		return fmt.Errorf("cannot verify retained checkout")
+	}
 	if r.Str("status") == "pending" {
 		sourceID := t.Label("source_task")
 		if sourceID != "" {
@@ -302,11 +321,12 @@ func (w *watcher) startOrResumeWorker(t board.TaskView) error {
 			// again after the final branch (including any WIP) is saved.
 			if !slices.Contains(t.Task.Needs, sourceID) || source == nil || source.Str("board_role") != "worker" ||
 				source.Str("repo") != r.Str("repo") || source.Str("board_task_state") != "completed" || source.Str("status") != "archived" ||
-				source.Str("branch") == "" || !git.HasBranch(r.Str("repo"), source.Str("branch")) {
+				source.Str("board_commit") == "" || source.Str("branch") == "" || !git.HasBranch(r.Str("repo"), source.Str("branch")) {
 				w.logf("Board review %s: waiting for archived implementation dependency %s in the same repo", t.ID(), sourceID)
 				return nil
 			}
 			r.SetString("board_source_branch", source.Str("branch"))
+			r.SetString("board_source_commit", source.Str("board_commit"))
 		} else if r.Str("board_source_branch") != "" {
 			return nil
 		}
@@ -330,18 +350,9 @@ func (w *watcher) claimAndStart(r *records.Record, t board.TaskView) error {
 	}
 	claimed, err := w.board.client.Claim(w.board.ctx, t.ID(), profile, time.Duration(w.board.config.LeaseSeconds)*time.Second)
 	if err != nil {
-		return records.Update(r.File, func(r *records.Record) {
-			r.SetString("board_reserved", "false")
-			r.SetString("board_task_state", "ready")
-		})
+		return w.claimFailed(r, t, err)
 	}
-	actor := claimed.Task.Claim.Actor
-	w.logf("Board claim %s: actor %s", t.ID(), actor)
-	if err := records.Update(r.File, func(r *records.Record) {
-		r.SetString("board_task_state", "claimed")
-		r.SetString("board_claim_actor", actor)
-		r.SetString("board_reserved", "true")
-	}); err != nil {
+	if err := w.recordClaim(r, claimed); err != nil {
 		return err
 	}
 	w.logf("Board claim %s: opening %s with %s", t.ID(), r.Str("name"), r.Str("agent"))
@@ -379,8 +390,20 @@ func (w *watcher) processLeadTask(t board.TaskView) error {
 		}
 		return w.ensureLead(t.Message.Channel, t.ID(), t.ID())
 	}
+	if r.Str("board_claim_actor") != "" && t.Task.State != "claimed" {
+		if err := w.closeLead(r); err != nil {
+			return err
+		}
+		if t.Task.State == "ready" {
+			w.board.retryTask(t.Message.Channel, t.ID())
+		}
+		return nil
+	}
 	if t.Task.State == "completed" || t.Task.State == "canceled" {
 		return w.closeLead(r)
+	}
+	if t.Task.State == "claimed" && t.Task.Claim != nil && t.Task.Claim.Actor != "" && t.Task.Claim.Actor == r.Str("board_claim_actor") && r.Str("board_pending_notice") == "true" && r.Str("board_reserved") == "true" {
+		return w.notifyHeldBinding(r, true)
 	}
 	if t.Task.State == "claimed" && (t.Task.Claim == nil || t.Task.Claim.Actor == "" || t.Task.Claim.Actor != r.Str("board_claim_actor")) {
 		if r.Str("board_claim_actor") != "" {
@@ -396,16 +419,16 @@ func (w *watcher) processLeadTask(t board.TaskView) error {
 		}
 		claimed, err := w.board.client.Claim(w.board.ctx, t.ID(), r.Str("board_profile"), time.Duration(w.board.config.LeaseSeconds)*time.Second)
 		if err != nil {
-			return records.Update(r.File, func(r *records.Record) { r.SetString("board_reserved", "false") })
+			return w.claimFailed(r, t, err)
 		}
-		actor := claimed.Task.Claim.Actor
-		if err := records.Update(r.File, func(r *records.Record) {
-			r.SetString("board_claim_actor", actor)
-			r.SetString("board_task_state", "claimed")
-		}); err != nil {
+		if err := w.recordClaim(r, claimed); err != nil {
 			return err
 		}
-		return w.notifyHeldBinding(r, true)
+		current, ok := records.Read(r.File)
+		if !ok {
+			return fmt.Errorf("missing claimed Lead binding")
+		}
+		return w.notifyHeldBinding(current, true)
 	}
 	return nil
 }
@@ -419,7 +442,10 @@ func (w *watcher) processDecisionTask(t board.TaskView) error {
 		return nil
 	}
 	if err := records.Update(parent.File, func(r *records.Record) {
-		r.SetString("board_decision_notice", t.ID())
+		pending := strings.Fields(r.Str("board_decision_notice"))
+		if !slices.Contains(pending, t.ID()) {
+			r.SetString("board_decision_notice", strings.Join(append(pending, t.ID()), " "))
+		}
 	}); err != nil {
 		return err
 	}
@@ -440,8 +466,11 @@ func (w *watcher) notifyBoardConversation(id string) error {
 			return err
 		}
 		if t.Task.State != "claimed" || t.Task.Claim == nil || t.Task.Claim.Actor == "" || t.Task.Claim.Actor != r.Str("board_claim_actor") {
-			if parent := w.bindingByThread(r.Str("board_parent")); parent != nil && parent.Str("board_role") == "lead" {
-				return w.notifyBoardConversation(parent.Str("board_thread"))
+			if parent := w.bindingByThread(r.Str("board_parent")); r.Str("board_role") == "worker" && parent != nil && parent.Str("board_role") == "lead" {
+				if err := w.notifyBoardConversation(parent.Str("board_thread")); err != nil {
+					return err
+				}
+				return records.Update(r.File, func(r *records.Record) { r.SetString("board_pending_notice", "false") })
 			}
 			return nil // fenced until a ready transition and fresh claim
 		}
@@ -467,11 +496,11 @@ func (w *watcher) notifyHeldBinding(r *records.Record, held bool) error {
 	if !ok {
 		return fmt.Errorf("can't read managed tab")
 	}
-	_, ok = rexWindow(win, r.Str("window_id"))
+	window, ok := rexWindow(win, r.Str("window_id"))
 	if !ok {
 		return fmt.Errorf("managed tab isn't open")
 	}
-	blocks := rexWindowBlocks(win, r.Str("window_id"))
+	blocks := managedBlocks(r, window)
 	if len(blocks) == 0 {
 		return fmt.Errorf("managed tab has no agent pane")
 	}
@@ -480,13 +509,24 @@ func (w *watcher) notifyHeldBinding(r *records.Record, held bool) error {
 		return fmt.Errorf("cannot verify managed agent process")
 	}
 	if name == "" {
+		if len(window.Blocks()) != 1 {
+			return fmt.Errorf("refusing to restart a shared window")
+		}
 		return w.restartManagedBinding(r)
+	}
+	if err := w.verifyDelivery(r); err != nil {
+		return err
 	}
 	if err := w.reserveTurn(r); err != nil {
 		return err
 	}
 	if !w.rex.Send(r.Str("session_id"), blocks[0], boardWakePrompt(r)+"\r") {
-		return records.Update(r.File, func(r *records.Record) { r.SetString("board_reserved", "false") })
+		if !held {
+			if err := records.Update(r.File, func(r *records.Record) { r.SetString("board_reserved", "false") }); err != nil {
+				return err
+			}
+		}
+		return fmt.Errorf("managed pane did not accept the Board prompt")
 	}
 	return records.Update(r.File, func(r *records.Record) {
 		r.SetString("board_running", "true")
@@ -510,7 +550,7 @@ func (w *watcher) restartManagedBinding(r *records.Record) error {
 	// A verified exit before the resume prompt was delivered means the
 	// preferred conversation failed to start. Do not loop on the same ID.
 	fresh := r.Str("board_need_prompt") == "true" && r.Str("status") == "active"
-	if fresh && r.Str("board_role") == "worker" && !w.boundCheckout(r) {
+	if r.Str("board_role") == "worker" && (!validWorkerLease(r.File) || (r.Str("status") != "archived" && !w.boundCheckout(r))) {
 		return fmt.Errorf("cannot verify the retained worker checkout")
 	}
 	if r.Str("status") == "active" {
@@ -557,9 +597,7 @@ func (w *watcher) restartManagedBinding(r *records.Record) error {
 func (w *watcher) fenceWorker(r *records.Record) error {
 	if r.Str("status") != "active" {
 		return records.Update(r.File, func(r *records.Record) {
-			r.SetString("board_claim_actor", "")
-			r.SetString("board_running", "false")
-			r.SetString("board_reserved", "false")
+			clearLease(r)
 		})
 	}
 	if !w.closeWorkspace(r.Str("session_id"), r.Str("window_id")) {
@@ -567,9 +605,7 @@ func (w *watcher) fenceWorker(r *records.Record) error {
 	}
 	if err := records.Update(r.File, func(r *records.Record) {
 		r.SetString("status", "closed")
-		r.SetString("board_running", "false")
-		r.SetString("board_reserved", "false")
-		r.SetString("board_claim_actor", "")
+		clearLease(r)
 	}); err != nil {
 		return err
 	}
@@ -602,9 +638,8 @@ func (w *watcher) closeLead(r *records.Record) error {
 		return fmt.Errorf("can't close Lead tab")
 	}
 	if err := records.Update(r.File, func(r *records.Record) {
+		clearLease(r)
 		r.SetString("status", "closed")
-		r.SetString("board_running", "false")
-		r.SetString("board_reserved", "false")
 	}); err != nil {
 		return err
 	}
@@ -618,13 +653,31 @@ func rexWindow(view rex.View, id string) (rex.Window, bool) {
 	return rex.FindWindow(view.Windows, id)
 }
 
-func rexWindowBlocks(view rex.View, id string) []string {
-	win, _ := rex.FindWindow(view.Windows, id)
-	return win.Blocks()
+// A floating cleanup dialog or a user's split pane cannot speak for the
+// managed conversation. Never guess which split is the original terminal.
+func managedBlocks(r *records.Record, win rex.Window) []string {
+	var tiled []string
+	for _, layer := range win.Layers {
+		if layer.Kind != "tiled" {
+			continue
+		}
+		for _, b := range layer.Blocks {
+			tiled = append(tiled, b.ID)
+		}
+	}
+	if id := r.Str("board_block"); id != "" {
+		if slices.Contains(tiled, id) {
+			return []string{id}
+		}
+		return nil
+	}
+	if len(tiled) != 1 {
+		return nil
+	}
+	return tiled
 }
 
-// A known foreground process with no agent is different from a missing
-// PID or an unreadable process table. Only the former permits recovery.
+// Only an identified agent or an idle wrapper shell is safe to act on.
 func (w *watcher) foregroundAgent(sid string, blocks []string) (string, bool) {
 	if len(blocks) == 0 {
 		return "", false
@@ -638,8 +691,22 @@ func (w *watcher) foregroundAgent(sid string, blocks []string) (string, bool) {
 	if !ok || len(procs.args[pid]) == 0 {
 		return "", false
 	}
-	name, _, _ := procs.agentIn(w.loadAgents(), pid)
-	return name, true
+	name, _, found := procs.agentIn(w.loadAgents(), pid)
+	return name, found || idleLoginShell(procs, pid)
+}
+
+// The managed wrapper execs the login shell with -l on exit.
+// A foreground editor, a shell script or a shell with jobs is not idle.
+func idleLoginShell(p processes, pid int) bool {
+	args := p.args[pid]
+	if len(args) != 2 || args[1] != "-l" || len(p.children[pid]) != 0 {
+		return false
+	}
+	switch filepath.Base(args[0]) {
+	case "bash", "zsh", "fish", "sh", "ksh":
+		return true
+	}
+	return false
 }
 
 // A failed CLI resume may return to the shell without any status event.
@@ -656,8 +723,9 @@ func (w *watcher) checkResumes() {
 		if !ok {
 			continue
 		}
-		name, known := w.foregroundAgent(r.Str("session_id"), rexWindowBlocks(view, r.Str("window_id")))
-		if !known || name != "" {
+		window, _ := rexWindow(view, r.Str("window_id"))
+		name, known := w.foregroundAgent(r.Str("session_id"), managedBlocks(r, window))
+		if !known || name != "" || len(window.Blocks()) != 1 {
 			continue
 		}
 		if r.Str("board_role") == "worker" || r.Str("board_claim_actor") != "" {
@@ -668,33 +736,6 @@ func (w *watcher) checkResumes() {
 		}
 		if err := w.restartManagedBinding(r); err != nil {
 			w.logf("Board resume %s: %v", r.Str("name"), err)
-		}
-	}
-}
-
-func (w *watcher) renewBoardClaims() {
-	for _, r := range w.workspaces() {
-		if r.Str("board_claim_actor") == "" || r.Str("board_task_state") != "claimed" || r.Str("status") != "active" || !w.board.routed(r) {
-			continue
-		}
-		if err := w.board.client.Renew(w.board.ctx, r.Str("board_task_id"), r.Str("board_profile"), r.Str("board_claim_actor"), time.Duration(w.board.config.LeaseSeconds)*time.Second); err != nil {
-			t, readErr := w.board.client.Task(w.board.ctx, r.Str("board_task_id"))
-			if readErr != nil {
-				w.logf("Board renew %s failed (%v); lease unreadable (%v), retrying", r.Str("name"), err, readErr)
-				continue
-			}
-			if t.Task.State != "claimed" || t.Task.Claim == nil || t.Task.Claim.Actor != r.Str("board_claim_actor") {
-				w.logf("Board renew %s: claim no longer owned; fencing", r.Str("name"))
-				var fenceErr error
-				if r.Str("board_role") == "lead" {
-					fenceErr = w.closeLead(r)
-				} else {
-					fenceErr = w.fenceWorker(r)
-				}
-				if fenceErr != nil {
-					w.logf("Board fence %s: %v", r.Str("name"), fenceErr)
-				}
-			}
 		}
 	}
 }
