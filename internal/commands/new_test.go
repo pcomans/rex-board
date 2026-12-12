@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pcomans/rex-board/internal/board"
+	"github.com/pcomans/rex-board/internal/git"
 	"github.com/pcomans/rex-board/internal/records"
 	"github.com/pcomans/rex-board/internal/rex"
 )
@@ -14,6 +16,8 @@ import (
 // the branch gained in the meantime.
 func TestFailedNewPreservesPendingBoardBinding(t *testing.T) {
 	a := testApp(t, &standIn{})
+	a.board = newBoardRuntime(board.Config{URL: "https://example.invalid"})
+	defer a.board.Stop()
 	if err := os.WriteFile(a.agents, []byte("Shell | zsh | | \n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -39,6 +43,8 @@ func TestFailedNewPreservesPendingBoardBinding(t *testing.T) {
 
 func TestBoardSourceBranchSuppliesImplementationCommit(t *testing.T) {
 	a := testApp(t, &standIn{})
+	a.board = newBoardRuntime(board.Config{URL: "https://example.invalid"})
+	defer a.board.Stop()
 	if err := os.WriteFile(a.agents, []byte("Shell | zsh | | \n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -60,9 +66,27 @@ func TestBoardSourceBranchSuppliesImplementationCommit(t *testing.T) {
 	r.SetString("status", "pending")
 	r.SetString("board_task_id", "review")
 	r.SetString("board_source_branch", "implement-change")
+	sha, _, ok := git.Head(dir)
+	if !ok {
+		t.Fatal("missing implementation")
+	}
+	r.SetString("board_source_commit", sha)
+	if out, err := exec.Command("git", "-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "unrelated later change").CombinedOutput(); err != nil {
+		t.Fatal(err, string(out))
+	}
 	if err := r.Write(); err != nil {
 		t.Fatal(err)
 	}
+	healthy := a.rex
+	a.rex = (&standIn{}).rex()
+	if st := a.createBranchWorkspace(repo, "review-change", "main", "", "", "", r); !st.Failed() {
+		t.Fatal("opened review without Rex")
+	}
+	r, ok = records.Read(r.File)
+	if !ok || r.Str("board_review_created") != "review-change" {
+		t.Fatal("lost retry identity")
+	}
+	a.rex = healthy
 	if st := a.createBranchWorkspace(repo, "review-change", "main", "", "", "", r); st.Failed() {
 		t.Fatal(st.Msg)
 	}

@@ -204,8 +204,11 @@ func (a *App) createBranchWorkspace(repo, branch, base, agentChoice, pr, prompt 
 	}
 	if pendingBoard != nil {
 		sf = pendingBoard.File
-		if source := pendingBoard.Str("board_source_branch"); source != "" {
-			sourceRef = "refs/heads/" + source
+		if pendingBoard.Str("board_source_branch") != "" {
+			sourceRef = pendingBoard.Str("board_source_commit")
+			if sourceRef == "" {
+				return refuse("missing implementation commit")
+			}
 		}
 	} else if exists(sf) {
 		return refuse("a workspace named '%s' already exists for %s", name, filepath.Base(repo))
@@ -215,7 +218,7 @@ func (a *App) createBranchWorkspace(repo, branch, base, agentChoice, pr, prompt 
 	if st.Failed() {
 		return st
 	}
-	start := a.managedCommand(agents.Words(a.agent(agentName).Start))
+	start := agents.Words(a.agent(agentName).Start)
 	if prompt != "" {
 		if len(start) == 0 {
 			return refuse("%s has no agent to send the prompt to", agentName)
@@ -225,8 +228,8 @@ func (a *App) createBranchWorkspace(repo, branch, base, agentChoice, pr, prompt 
 	how := ""
 	switch {
 	case sourceRef != "":
-		if git.HasBranch(repo, branch) {
-			return refuse("review branch %s already exists", branch)
+		if tip, ok := git.BranchTip(repo, branch); ok && (pendingBoard.Str("board_review_created") != branch || tip != sourceRef) {
+			return refuse("review branch %s does not match a previous setup attempt", branch)
 		}
 		how = "from " + sourceRef
 	case git.HasBranch(repo, branch):
@@ -275,41 +278,80 @@ func (a *App) createBranchWorkspace(repo, branch, base, agentChoice, pr, prompt 
 		if st.Failed() || interrupted() {
 			return st
 		}
+		if pendingBoard != nil {
+			head, actual, ok := git.Head(dir)
+			owner, owned := git.RepoOf(dir)
+			if !ok || !owned || owner != repo || actual != branch || git.Holder(repo, branch) != dir || (sourceRef != "" && head != sourceRef) {
+				return refuse("cannot verify the new task checkout")
+			}
+			// Checkpoint the verified checkout before opening Rex. If the
+			// watcher exits, a retry can prove which worktree it created.
+			if err := records.Update(sf, func(cur *records.Record) {
+				cur.SetString("branch", branch)
+				cur.SetString("base", base)
+				if sourceRef != "" && madeBranch {
+					cur.SetString("board_review_created", branch)
+				}
+			}); err != nil {
+				return failure(err)
+			}
+		}
 		a.startSpare(repo)
-		if sid, wid, opened = a.openWorkspace(repo, name, dir, start); !opened {
+		if pendingBoard != nil && pendingBoard.Str("board_role") == "worker" {
+			if err := a.verifyWorkerLaunch(pendingBoard); err != nil {
+				return refuse("cannot verify worker after checkout: %v", err)
+			}
+		}
+		if pendingBoard != nil {
+			sid, wid, opened = a.openManagedWindow(pendingBoard, repo, a.repoLabel(repo), name, dir, start)
+		} else {
+			sid, wid, opened = a.openWorkspace(repo, name, dir, start)
+		}
+		if !opened {
 			return refuse("couldn't open a Rex tab")
 		}
 		if interrupted() {
 			return Status{}
 		}
-		r := records.New(sf)
+		publish := func(r *records.Record) {
+			r.SetString("name", name)
+			r.SetString("repo", repo)
+			r.SetString("path", dir)
+			r.SetString("branch", branch)
+			r.SetString("base", base)
+			if n, err := strconv.Atoi(pr); err == nil {
+				r.SetInt("pr", n)
+			} else {
+				r.SetNull("pr")
+			}
+			r.SetString("agent", agentName)
+			r.SetString("created_at", epoch.Now())
+		}
 		if pendingBoard != nil {
-			// Publish the tab and the claim together, keeping the original
-			// pending record intact for rollback if setup is interrupted.
-			var ok bool
-			r, ok = records.Read(sf)
-			if !ok || r.Str("board_task_id") != pendingBoard.Str("board_task_id") || r.Str("status") != "pending" {
+			// Preserve a renewal that raced a slow fetch. Never republish an
+			// expired claim from the snapshot used to begin workspace setup.
+			published := false
+			err := records.Update(sf, func(cur *records.Record) {
+				if cur.Str("status") != "pending" || !sameLaunchBinding(pendingBoard, cur) {
+					return
+				}
+				publish(cur)
+				setManagedTab(cur, sid, wid, false)
+				published = true
+			})
+			if err != nil {
+				return failure(err)
+			}
+			if !published {
 				return refuse("Board binding changed during setup")
 			}
-			r.SetString("board_running", "true")
-			r.SetString("board_reserved", "false")
-			r.SetString("board_pending_notice", "false")
+			return Status{}
 		}
-		r.SetString("name", name)
-		r.SetString("repo", repo)
-		r.SetString("path", dir)
-		r.SetString("branch", branch)
-		r.SetString("base", base)
-		if n, err := strconv.Atoi(pr); err == nil {
-			r.SetInt("pr", n)
-		} else {
-			r.SetNull("pr")
-		}
-		r.SetString("agent", agentName)
+		r := records.New(sf)
+		publish(r)
 		r.SetString("session_id", sid)
 		r.SetString("window_id", wid)
 		r.SetString("status", "active")
-		r.SetString("created_at", epoch.Now())
 		r.SetNull("archived_at")
 		if err := r.Write(); err != nil {
 			return failure(err)
@@ -323,17 +365,35 @@ func (a *App) createBranchWorkspace(repo, branch, base, agentChoice, pr, prompt 
 	}
 	if st.Failed() {
 		code := st.Report()
-		if opened {
-			a.closeWorkspace(sid, wid)
-		}
-		if pendingBoard != nil {
-			if err := pendingBoard.Write(); err != nil {
-				warnf("rex-board: preserved no Board binding after failed worktree setup: %v", err)
+		if opened && pendingBoard != nil {
+			if err := a.rollbackBoardTab(pendingBoard, sid, wid); err != nil {
+				return failure(err)
 			}
-		} else if err := os.Remove(sf); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			warnf("rex-board: %v", err)
+		} else if opened && !a.closeWorkspace(sid, wid) {
+			return refuse("cannot close unfinished tab, checkout retained")
 		}
-		removed := !exists(dir) || git.RemoveWorktree(repo, dir)
+		if pendingBoard == nil {
+			if err := os.Remove(sf); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				warnf("rex-board: %v", err)
+			}
+		} else if opened {
+			if err := records.Update(sf, func(cur *records.Record) {
+				if cur.Str("window_id") == wid && cur.Str("session_id") == sid {
+					cur.SetString("status", "pending")
+					cur.SetString("board_running", "false")
+					cur.SetNull("session_id")
+					cur.SetNull("window_id")
+				}
+			}); err != nil {
+				return failure(err)
+			}
+		}
+		removed := !exists(dir)
+		if !removed && pendingBoard != nil {
+			removed = git.Holder(repo, branch) == dir && git.Shown(repo, "worktree", "remove", dir)
+		} else if !removed {
+			removed = git.RemoveWorktree(repo, dir)
+		}
 		if git.Prune(repo) && removed {
 			warnf("rex-board: undid the unfinished workspace '%s'", name)
 		} else {
@@ -349,7 +409,7 @@ func (a *App) createBranchWorkspace(repo, branch, base, agentChoice, pr, prompt 
 		prNote = " (PR #" + pr + ")"
 	}
 	info("Created " + name + " " + how + prNote)
-	if len(a.agentEnv) == 0 {
+	if pendingBoard == nil {
 		a.selectSession(sid, wid, name)
 	}
 	return Status{}

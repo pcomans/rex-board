@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -30,6 +31,7 @@ func (c *Client) command(ctx context.Context, args ...string) *exec.Cmd {
 		args = append(args, "--scope", c.config.Scope)
 	}
 	cmd := exec.CommandContext(ctx, c.Vercel, args...)
+	cmd.WaitDelay = 2 * time.Second
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {
@@ -44,6 +46,8 @@ func (c *Client) output(ctx context.Context, args ...string) ([]byte, error) {
 	if c.Run != nil {
 		return c.Run(ctx, args...)
 	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	cmd := c.command(ctx, args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -56,6 +60,19 @@ func (c *Client) output(ctx context.Context, args ...string) ([]byte, error) {
 		return nil, fmt.Errorf("vercel board %s: %w", strings.Join(args, " "), err)
 	}
 	return out, nil
+}
+
+// Actor resolves a profile to its full Board identity.
+func (c *Client) Actor(ctx context.Context, profile string) (string, error) {
+	out, err := c.output(ctx, "whoami", "--as", profile, "--json")
+	if err != nil {
+		return "", err
+	}
+	var me struct{ Actor string }
+	if json.Unmarshal(out, &me) != nil || me.Actor == "" {
+		return "", fmt.Errorf("missing Board actor for %s", profile)
+	}
+	return me.Actor, nil
 }
 
 // Cursor captures a channel's current event position before reconciliation.
@@ -130,8 +147,8 @@ func (c *Client) Tasks(ctx context.Context, channel string) ([]TaskView, error) 
 			Tasks  []TaskView `json:"tasks"`
 			Cursor string     `json:"cursor"`
 		}
-		if err := json.Unmarshal(out, &page); err != nil {
-			return nil, fmt.Errorf("parse Board tasks: %w", err)
+		if err := json.Unmarshal(out, &page); err != nil || page.Tasks == nil {
+			return nil, fmt.Errorf("invalid Board task listing for %s", channel)
 		}
 		for _, t := range page.Tasks {
 			if t.ID() != "" {
@@ -146,17 +163,25 @@ func (c *Client) Tasks(ctx context.Context, channel string) ([]TaskView, error) 
 	}
 }
 
-// Task rereads one thread's current state after an event.
-func (c *Client) Task(ctx context.Context, id string) (TaskView, error) {
+// Thread reads a root, including ordinary discussions with no task state.
+func (c *Client) Thread(ctx context.Context, id string) (TaskView, error) {
 	out, err := c.output(ctx, "read", id, "--json")
 	if err != nil {
 		return TaskView{}, err
 	}
 	var t TaskView
-	if err := json.Unmarshal(out, &t); err != nil || t.ID() != id || t.Task.State == "" {
-		return TaskView{}, fmt.Errorf("parse Board task %s", id)
+	if err := json.Unmarshal(out, &t); err != nil || t.ID() != id {
+		return TaskView{}, fmt.Errorf("parse Board thread %s", id)
 	}
 	return t, nil
+}
+
+func (c *Client) Task(ctx context.Context, id string) (TaskView, error) {
+	t, err := c.Thread(ctx, id)
+	if err == nil && t.Task.State == "" {
+		return TaskView{}, fmt.Errorf("parse Board task %s", id)
+	}
+	return t, err
 }
 
 // Claim claims a particular task under profile and returns its actual lease.
@@ -164,10 +189,27 @@ func (c *Client) Claim(ctx context.Context, id, profile string, lease time.Durat
 	return c.taskWrite(ctx, "claim", id, profile, fmt.Sprintf("%ds", int(lease/time.Second)))
 }
 
-// Renew extends an existing claim under the same Board profile.
-func (c *Client) Renew(ctx context.Context, id, profile string, lease time.Duration) error {
-	_, err := c.taskWrite(ctx, "renew", id, profile, fmt.Sprintf("%ds", int(lease/time.Second)))
-	return err
+// ErrClaimLost means Board no longer confirms this particular claim.
+var ErrClaimLost = errors.New("Board claim changed")
+
+// The CLI renews by task ID and profile, without an epoch argument. Check
+// both sides of the call so a replacement claim cannot be adopted locally.
+func (c *Client) Renew(ctx context.Context, id, profile string, owner LeaseOwner, lease time.Duration) (string, error) {
+	current, err := c.Task(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if !current.Task.HeldBy(owner) {
+		return "", ErrClaimLost
+	}
+	t, err := c.taskWrite(ctx, "renew", id, profile, fmt.Sprintf("%ds", int(lease/time.Second)))
+	if err != nil {
+		return "", err
+	}
+	if !t.Task.HeldBy(owner) {
+		return "", ErrClaimLost
+	}
+	return t.Task.Claim.Until, nil
 }
 
 func (c *Client) Release(ctx context.Context, id, profile string) error {
@@ -193,7 +235,7 @@ func (c *Client) taskWrite(ctx context.Context, action, id, profile, lease strin
 	}
 	// The nested task owns the actor. The sparse top-level claim only carries
 	// epoch/expiry and must never erase it.
-	if answer.Claim != nil && answer.Task.Task.Claim != nil {
+	if answer.Claim != nil && answer.Claim.Until != "" && answer.Task.Task.Claim != nil {
 		answer.Task.Task.Claim.Until = answer.Claim.Until
 	}
 	if action == "claim" && (answer.Task.Task.State != "claimed" || answer.Task.Task.Claim == nil || answer.Task.Task.Claim.Actor == "") {
@@ -212,9 +254,11 @@ func (c *Client) Tail(ctx context.Context, channel, after string) (<-chan Event,
 	if after != "" {
 		args = append(args, "--after", after)
 	}
-	cmd := c.command(ctx, args...)
+	tailCtx, cancel := context.WithCancel(ctx)
+	cmd := c.command(tailCtx, args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		cancel()
 		close(events)
 		done <- err
 		close(done)
@@ -223,12 +267,14 @@ func (c *Client) Tail(ctx context.Context, channel, after string) (<-chan Event,
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
+		cancel()
 		close(events)
 		done <- err
 		close(done)
 		return events, done
 	}
 	go func() {
+		defer cancel()
 		defer close(events)
 		defer close(done)
 		scanner := bufio.NewScanner(stdout)
@@ -250,6 +296,9 @@ func (c *Client) Tail(ctx context.Context, channel, after string) (<-chan Event,
 		if err == nil {
 			err = cmd.Wait()
 		} else {
+			// A live tail cannot exit on its own after its reader stops.
+			cancel()
+			_ = stdout.Close()
 			_ = cmd.Wait()
 		}
 		if ctx.Err() != nil {

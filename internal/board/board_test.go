@@ -36,15 +36,19 @@ func TestLoadConfigDisabledAndDefaults(t *testing.T) {
 
 func TestConfigRefusesBroadOrUnsafeInput(t *testing.T) {
 	for name, edit := range map[string]func(*Config){
-		"missing URL": func(c *Config) { c.URL = "" },
-		"no channels": func(c *Config) { c.Routes = nil },
-		"prefix":      func(c *Config) { c.Routes[0].Channel = "work/" },
-		"hash prefix": func(c *Config) { c.Routes[0].Channel = "#work" },
-		"duplicate":   func(c *Config) { c.Routes = append(c.Routes, c.Routes[0]) },
-		"bad role":    func(c *Config) { c.Routes[0].Role = "everybody" },
-		"no capacity": func(c *Config) { c.MaxActive = 0 },
-		"long lease":  func(c *Config) { c.LeaseSeconds = 301 },
-		"bad renewal": func(c *Config) { c.RenewSeconds = 300 },
+		"missing URL":   func(c *Config) { c.URL = "" },
+		"malformed URL": func(c *Config) { c.URL = "not a URL" },
+		"missing host":  func(c *Config) { c.URL = "https:///board" },
+		"wildcard":      func(c *Config) { c.Routes[0].Channel = "work/*" },
+		"all":           func(c *Config) { c.Routes[0].Channel = "*" },
+		"no channels":   func(c *Config) { c.Routes = nil },
+		"prefix":        func(c *Config) { c.Routes[0].Channel = "work/" },
+		"hash prefix":   func(c *Config) { c.Routes[0].Channel = "#work" },
+		"duplicate":     func(c *Config) { c.Routes = append(c.Routes, c.Routes[0]) },
+		"bad role":      func(c *Config) { c.Routes[0].Role = "everybody" },
+		"no capacity":   func(c *Config) { c.MaxActive = 0 },
+		"long lease":    func(c *Config) { c.LeaseSeconds = 301 },
+		"bad renewal":   func(c *Config) { c.RenewSeconds = 300 },
 	} {
 		c := validConfig()
 		edit(&c)
@@ -125,7 +129,10 @@ func TestClientTaskCalls(t *testing.T) {
 	var calls [][]string
 	c.Run = func(_ context.Context, args ...string) ([]byte, error) {
 		calls = append(calls, append([]string(nil), args...))
-		return []byte(`{"task":{"message":{"id":"msg_opaque","channel":"work"},"task":{"state":"claimed","claim":{"actor":"new-owned-claim","until":"earlier"}}},"claim":{"epoch":1,"until":"later"}}`), nil
+		if args[0] == "read" {
+			return []byte(`{"message":{"id":"msg_opaque","task":{"state":"claimed","epoch":1,"claim":{"actor":"new-owned-claim"}}}}`), nil
+		}
+		return []byte(`{"task":{"message":{"id":"msg_opaque","channel":"work"},"task":{"state":"claimed","epoch":1,"claim":{"actor":"new-owned-claim","until":"earlier"}}},"claim":{"epoch":1,"until":"later"}}`), nil
 	}
 	claimed, err := c.Claim(context.Background(), "msg_opaque", "worker", 5*time.Minute)
 	if err != nil {
@@ -134,7 +141,7 @@ func TestClientTaskCalls(t *testing.T) {
 	if claimed.Task.Claim.Actor != "new-owned-claim" || claimed.Task.Claim.Until != "later" {
 		t.Fatalf("claim normalization lost owned claim: %+v", claimed.Task.Claim)
 	}
-	if err := c.Renew(context.Background(), "msg_opaque", "worker", 5*time.Minute); err != nil {
+	if _, err := c.Renew(context.Background(), "msg_opaque", "worker", LeaseOwner{claimed.Task.Claim.Actor, 1}, 5*time.Minute); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Release(context.Background(), "msg_opaque", "worker"); err != nil {
@@ -142,6 +149,7 @@ func TestClientTaskCalls(t *testing.T) {
 	}
 	want := [][]string{
 		{"tasks", "claim", "msg_opaque", "--as", "worker", "--json", "--lease", "300s"},
+		{"read", "msg_opaque", "--json"},
 		{"tasks", "renew", "msg_opaque", "--as", "worker", "--json", "--lease", "300s"},
 		{"tasks", "release", "msg_opaque", "--as", "worker", "--json"},
 	}
@@ -202,5 +210,66 @@ func TestOlderThreadsKeepFirstCursor(t *testing.T) {
 	roots, cursor, err := c.Threads(context.Background(), "talk")
 	if err != nil || len(roots) != 2 || roots[1].ID != "old" || cursor != "initial" {
 		t.Fatalf("roots=%v cursor=%s err=%v", roots, cursor, err)
+	}
+}
+
+func TestRenewRequiresExactActor(t *testing.T) {
+	c := NewClient(validConfig())
+	for _, actor := range []string{"", "other+worker", "owner+other", "owner+worker"} {
+		c.Run = func(_ context.Context, args ...string) ([]byte, error) {
+			var task TaskView
+			task.Message.ID = "msg_opaque"
+			task.Task = Task{State: "claimed", Epoch: 1, Claim: &Claim{Actor: actor, Until: "later"}}
+			if args[0] == "read" {
+				return json.Marshal(task)
+			}
+			return json.Marshal(map[string]TaskView{"task": task})
+		}
+		_, err := c.Renew(context.Background(), "msg_opaque", "worker", LeaseOwner{"owner+worker", 1}, 5*time.Minute)
+		if (err == nil) != (actor == "owner+worker") {
+			t.Errorf("renewal for %q: %v", actor, err)
+		}
+	}
+}
+
+func TestOversizedTailRecordReapsTransport(t *testing.T) {
+	c := NewClient(validConfig())
+	c.Vercel = filepath.Join(t.TempDir(), "transport")
+	if err := os.WriteFile(c.Vercel, []byte("#!/bin/sh\nhead -c 2200000 /dev/zero\nsleep 20\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, done := c.Tail(ctx, "work", "")
+	if err := <-done; err == nil || ctx.Err() != nil {
+		t.Fatalf("oversized record did not stop tail promptly: %v", err)
+	}
+}
+
+func TestRenewCannotAdoptReplacementClaim(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		before, after, calls int
+	}{
+		{"already reclaimed", 2, 2, 1}, {"reclaimed during renewal", 1, 2, 2}, {"unknown epoch", 0, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewClient(validConfig())
+			calls := 0
+			c.Run = func(_ context.Context, args ...string) ([]byte, error) {
+				calls++
+				var task TaskView
+				task.Message.ID = "msg_opaque"
+				task.Task = Task{State: "claimed", Epoch: tc.before, Claim: &Claim{Actor: "owner+worker", Until: "later"}}
+				if args[0] == "read" {
+					return json.Marshal(task)
+				}
+				task.Task.Epoch = tc.after
+				return json.Marshal(map[string]TaskView{"task": task})
+			}
+			if _, err := c.Renew(context.Background(), "msg_opaque", "worker", LeaseOwner{"owner+worker", 1}, time.Minute); err != ErrClaimLost || calls != tc.calls {
+				t.Fatalf("renew returned %v after %d calls", err, calls)
+			}
+		})
 	}
 }

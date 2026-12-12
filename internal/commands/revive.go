@@ -147,6 +147,11 @@ func parseProcesses(out string) processes {
 // or one or two levels below it (workspace tabs run the agent under a small
 // wrapper). It returns the agent's name and command line.
 func (p processes) agentIn(list []agents.Agent, pid int) (name string, args []string, ok bool) {
+	name, q, ok := p.agentPID(list, pid)
+	return name, p.args[q], ok
+}
+
+func (p processes) agentPID(list []agents.Agent, pid int) (string, int, bool) {
 	programs := agents.Programs(list)
 	pids := append([]int{pid}, p.children[pid]...)
 	for _, c := range p.children[pid] {
@@ -154,10 +159,10 @@ func (p processes) agentIn(list []agents.Agent, pid int) (name string, args []st
 	}
 	for _, q := range pids {
 		if name, ok := agents.InPane(programs, p.args[q]); ok {
-			return name, p.args[q], true
+			return name, q, true
 		}
 	}
-	return "", nil, false
+	return "", 0, false
 }
 
 // Snapshot saves which panes run an agent.

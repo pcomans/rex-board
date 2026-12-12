@@ -2,7 +2,11 @@ package commands
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
+	"io"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"time"
 
@@ -40,6 +44,10 @@ func (a *App) Delete(args []string) Status {
 	if use := dirUse(dir); use != "idle" {
 		return refuse("can't delete '%s': a process may still use it (check: %s)", r.Str("name"), use)
 	}
+	before, err := checkoutDigest(dir)
+	if err != nil {
+		return refuse("cannot verify checkout contents: %v", err)
+	}
 	fmt.Printf("Delete worktree %s at %s?\n\n%s\n", r.Str("name"), dir, unsavedSummary(work))
 	fmt.Println("Ignored files are deleted too. The task branch and Board history stay.")
 	if !yes {
@@ -72,6 +80,9 @@ func (a *App) Delete(args []string) Status {
 	if use := dirUse(dir); use != "idle" {
 		return refuse("a process entered the worktree while cleanup was confirmed (check: %s)", use)
 	}
+	if now, err := checkoutDigest(dir); err != nil || now != before {
+		return refuse("checkout contents changed or became unreadable during confirmation; nothing deleted")
+	}
 	if r.Str("status") == "active" {
 		if !a.closeWorkspace(r.Str("session_id"), r.Str("window_id")) {
 			return refuse("can't fence the managed tab; worktree left untouched")
@@ -97,6 +108,53 @@ func (a *App) Delete(args []string) Status {
 	return Status{}
 }
 
+// A porcelain status line can stay the same across edits. Include the
+// index, HEAD, untracked and ignored files in the destructive confirmation.
+// This walk runs only for an explicit delete, never in the watcher.
+func checkoutDigest(dir string) ([sha256.Size]byte, error) {
+	h := sha256.New()
+	index, err := git.IndexDigest(dir)
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	h.Write(index[:])
+	err = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(h, "%q %d ", path, info.Mode())
+		switch {
+		case entry.IsDir():
+			return nil
+		case info.Mode()&os.ModeSymlink != 0:
+			target, err := os.Readlink(path)
+			fmt.Fprintf(h, "%q", target)
+			return err
+		case info.Mode().IsRegular():
+			f, err := os.Open(path)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			fmt.Fprintf(h, "%d:", info.Size())
+			n, err := io.Copy(h, f)
+			if err == nil && n != info.Size() {
+				return fmt.Errorf("file changed while reading %s", path)
+			}
+			return err
+		default:
+			return fmt.Errorf("cannot verify special file %s", path)
+		}
+	})
+	var sum [sha256.Size]byte
+	copy(sum[:], h.Sum(nil))
+	return sum, err
+}
+
 func (a *App) boundCheckout(r *records.Record) bool {
 	repo, name, dir := r.Str("repo"), r.Str("name"), r.Str("path")
 	if r.Str("board_thread") == "" || r.Str("board_role") == "lead" || repo == "" || name == "" || name == "." || name == ".." || filepath.Base(name) != name || dir != filepath.Join(a.ws, a.repoKey(repo), name) {
@@ -107,19 +165,23 @@ func (a *App) boundCheckout(r *records.Record) bool {
 		return false
 	}
 	actual, err := filepath.EvalSymlinks(dir)
-	return err == nil && actual == filepath.Join(root, a.repoKey(repo), name) && r.Str("branch") != "" && git.Holder(repo, r.Str("branch")) == actual
+	if err != nil || actual != filepath.Join(root, a.repoKey(repo), name) || r.Str("branch") == "" || git.Holder(repo, r.Str("branch")) != actual {
+		return false
+	}
+	owner, ok := git.RepoOf(actual)
+	return ok && owner == repo && git.CurrentBranch(actual) == r.Str("branch")
 }
 
 func (a *App) cleanupStillRequested(r *records.Record) bool {
 	cfg, ok, err := board.LoadConfig(a.boardConfigPath())
-	if err != nil || !ok || r.Str("board_task_id") == "" {
+	if err != nil || !ok || r.Str("board_identity") != boardIdentity(cfg) || r.Str("board_task_id") == "" {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	task, err := board.NewClient(cfg).Task(ctx, r.Str("board_task_id"))
 	_, routed := cfg.RouteFor(task.Message.Channel)
-	return err == nil && routed && !task.Message.Deleted && task.Label("cleanup") == "delete"
+	return err == nil && routed && task.Message.Channel == r.Str("board_channel") && !task.Message.Deleted && task.Label("cleanup") == "delete"
 }
 
 func (a *App) markDeleted(r *records.Record) error {

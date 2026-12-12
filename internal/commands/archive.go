@@ -81,6 +81,12 @@ func (a *App) Archive(args []string) Status {
 	}
 
 	if isDir(dir) {
+		if r.Str("board_thread") != "" && !a.boundCheckout(r) {
+			return refuse("cannot verify the task checkout before archival")
+		}
+		if r.Str("board_thread") != "" && dirUse(dir) != "idle" {
+			return refuse("a process may still be using '%s'; checkout retained", wsName)
+		}
 		work := git.Saved(a.git, dir, r.Str("base"))
 		if why := archiveRefusal(wsName, work); why != "" {
 			return refuse("%s", why)
@@ -112,10 +118,20 @@ func (a *App) Archive(args []string) Status {
 				infof("Saved WIP commit %s.", short)
 			}
 		}
-		if err := recordBranch(r); err != nil {
-			return refuse("can't note the branch, so nothing was removed: %v", err)
+		if r.Str("board_thread") != "" {
+			commit, branch, ok := git.Head(dir)
+			if !ok || branch == "" || !a.boundCheckout(r) {
+				return refuse("cannot verify the task checkout before archival")
+			}
+			if err := records.Update(r.File, func(current *records.Record) {
+				current.SetString("board_commit", commit)
+			}); err != nil {
+				return failure(err)
+			}
+		} else if err := recordBranch(r); err != nil {
+			return failure(err)
 		}
-		if !git.RemoveWorktreeShown(repo, dir) {
+		if !git.Shown(repo, "worktree", "remove", dir) {
 			return refuse("git worktree remove failed")
 		}
 	}
@@ -260,9 +276,33 @@ func (a *App) Restore(args []string) Status {
 	if st.Failed() {
 		return st
 	}
+	if r.Str("board_thread") != "" {
+		return refuse("Board workspaces resume through the dispatcher")
+	}
+	return a.restoreWorkspace(r, "")
+}
+
+func (a *App) restoreWorkspace(r *records.Record, freshPrompt string) Status {
 	wsName, dir, repo, branch, status := r.Str("name"), r.Str("path"), r.Str("repo"), r.Str("branch"), r.Str("status")
 	if status != "archived" && status != "closed" {
 		return refuse("'%s' is open already", wsName)
+	}
+	// Agents keep sessions per folder, and the worktree is back at the same path.
+	name := r.Str("agent")
+	if name == "" && r.Str("board_role") != "worker" {
+		name = "Claude Code"
+	}
+	agent := a.agent(name)
+	command := agents.Words(agent.ResumeCommand(""))
+	if freshPrompt != "" {
+		command = agents.Words(agent.Start)
+		if len(command) == 0 {
+			return refuse("no start command for %s", name)
+		}
+		command = append(command, freshPrompt)
+	}
+	if r.Str("board_role") == "worker" && !validManagedCommand(command) {
+		return refuse("no usable agent command for %s", name)
 	}
 	if status == "closed" && isDir(dir) {
 		// its worktree is still there, unsaved work and all
@@ -281,28 +321,38 @@ func (a *App) Restore(args []string) Status {
 		}
 		a.startSpare(repo)
 	}
-	// Agents keep sessions per folder, and the worktree is back at the same path.
-	name := r.Str("agent")
-	if name == "" {
-		name = "Claude Code"
+	if r.Str("board_role") == "worker" && (!a.boundCheckout(r) || a.verifyWorkerLaunch(r) != nil) {
+		return refuse("cannot verify the retained checkout or worker lease")
 	}
-	cmd := a.managedCommand(agents.Words(a.agent(name).ResumeCommand("")))
-	sid, wid, ok := a.openWorkspace(repo, r.Or("display", "name"), dir, cmd)
+	var sid, wid string
+	var ok bool
+	if r.Str("board_role") == "worker" {
+		sid, wid, ok = a.openManagedWindow(r, repo, a.repoLabel(repo), r.Or("display", "name"), dir, command)
+	} else {
+		sid, wid, ok = a.openWorkspace(repo, r.Or("display", "name"), dir, command)
+	}
 	if !ok {
 		return refuse("couldn't open a Rex tab")
 	}
-	err := records.Update(r.File, func(r *records.Record) {
-		r.SetString("status", "active")
-		r.SetNull("archived_at")
-		r.SetString("session_id", sid)
-		r.SetString("window_id", wid)
-		r.SetString("last_active", epoch.Now())
-	})
-	if err != nil {
-		return failure(err)
+	if r.Str("board_role") == "worker" {
+		if err := a.publishManagedTab(r, sid, wid, freshPrompt == ""); err != nil {
+			return failure(err)
+		}
+	} else {
+		err := records.Update(r.File, func(r *records.Record) {
+			r.SetString("status", "active")
+			r.SetNull("archived_at")
+			r.SetString("session_id", sid)
+			r.SetString("window_id", wid)
+			r.SetNull("board_block")
+			r.SetString("last_active", epoch.Now())
+		})
+		if err != nil {
+			return failure(err)
+		}
 	}
 	infof("Restored '%s' at %s", wsName, a.tilde(dir))
-	if len(a.agentEnv) == 0 {
+	if r.Str("board_role") != "worker" {
 		a.selectSession(sid, wid, wsName)
 	}
 	return Status{}

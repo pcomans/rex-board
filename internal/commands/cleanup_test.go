@@ -84,6 +84,14 @@ func TestDeleteRequiresConfirmationAndKeepsBranch(t *testing.T) {
 	if err := r.Write(); err != nil {
 		t.Fatal(err)
 	}
+	file := original + "/ignored-or-uncommitted"
+	a.in = bufio.NewReader(editWhileConfirming{t, file})
+	if st := a.Delete([]string{id(r)}); !st.Failed() {
+		t.Fatal("confirmed a stale checkout after contents changed")
+	}
+	if data, err := os.ReadFile(file); err != nil || string(data) != "edit" {
+		t.Fatal("lost later edit")
+	}
 	a.in = bufio.NewReader(strings.NewReader("delete\n"))
 	if st := a.Delete([]string{id(r)}); st.Failed() {
 		t.Fatal(st.Msg)
@@ -106,4 +114,38 @@ func (c changeDuringConfirmation) Read(p []byte) (int, error) {
 		c.t.Fatal(err)
 	}
 	return copy(p, "delete\n"), nil
+}
+
+type editWhileConfirming struct {
+	t    *testing.T
+	file string
+}
+
+func (c editWhileConfirming) Read(p []byte) (int, error) {
+	if err := os.WriteFile(c.file, []byte("edit"), 0600); err != nil {
+		c.t.Fatal(err)
+	}
+	return copy(p, "delete\n"), nil
+}
+
+func TestCompletedWorkerPreservesBusyCheckout(t *testing.T) {
+	w, r := testBoardWatcher(t, &standIn{}, 1)
+	defer w.board.Stop()
+	r.SetString("status", "closed")
+	if err := r.Write(); err != nil {
+		t.Fatal(err)
+	}
+	dir := r.Str("path")
+	if out, err := exec.Command("git", "-C", r.Str("repo"), "worktree", "add", "-q", "-b", r.Str("branch"), dir, "origin/main").CombinedOutput(); err != nil {
+		t.Fatalf("worktree: %v %s", err, out)
+	}
+	p := exec.Command("sleep", "30")
+	p.Dir = dir
+	if err := p.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Process.Kill(); _ = p.Wait() }()
+	if err := w.archiveCompletedWorker(r); err == nil || !isDir(dir) || status(t, r) != "closed" {
+		t.Fatalf("busy checkout archived: %v", err)
+	}
 }

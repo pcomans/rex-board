@@ -334,7 +334,9 @@ func TestBoardSmoke(t *testing.T) {
 	var lead smokeBinding
 	for _, answer := range []string{"intake ok", "follow-up ok"} {
 		if lead.Thread != "" {
-			if _, err := b.run(ctx, "reply", conversationID, "Please reply with exactly 'follow-up ok'. This is still an ordinary question.", "--as", "rex-board-smoke"); err != nil {
+			// The permission driver only authorizes replies to this exact root.
+			followUp := "Please reply to the original thread root " + conversationID + " with exactly 'follow-up ok'. This is still an ordinary question."
+			if _, err := b.run(ctx, "reply", conversationID, followUp, "--as", "rex-board-smoke"); err != nil {
 				fail("follow-up: %v", err)
 			}
 		}

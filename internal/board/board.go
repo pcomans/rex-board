@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -46,6 +47,18 @@ type Task struct {
 	Claim  *Claim   `json:"claim"`
 	Result string   `json:"result"`
 	Reason string   `json:"reason"`
+}
+
+// The same profile can reclaim the same task. Only a new claim changes
+// the epoch. Renewing the current lease changes its deadline.
+type LeaseOwner struct {
+	Actor string
+	Epoch int
+}
+
+func (t Task) HeldBy(owner LeaseOwner) bool {
+	return owner.Actor != "" && owner.Epoch > 0 && t.State == "claimed" && t.Claim != nil &&
+		t.Claim.Actor == owner.Actor && t.Epoch == owner.Epoch
 }
 
 // Claim identifies a task lease. Tokens are deliberately not represented:
@@ -142,9 +155,12 @@ func LoadConfig(path string) (Config, bool, error) {
 
 // Validate rejects broad or ambiguous configurations before any Board call.
 func (c Config) Validate() error {
+	u, err := url.Parse(c.URL)
 	switch {
 	case c.URL == "":
 		return errors.New("Board config: url is required")
+	case err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.Fragment != "":
+		return errors.New("Board config: expected an absolute HTTP or HTTPS Board URL")
 	case c.MaxActive < 1 || c.MaxActive > 32:
 		return errors.New("Board config: max_active_agents must be between 1 and 32")
 	case c.LeaseSeconds < 30 || c.LeaseSeconds > 300:
@@ -161,7 +177,7 @@ func (c Config) Validate() error {
 		default:
 			return fmt.Errorf("Board config: channel %q role must be lead, worker, or decision", r.Channel)
 		}
-		if r.Channel == "" || strings.HasPrefix(r.Channel, "#") || strings.HasSuffix(r.Channel, "/") || strings.ContainsAny(r.Channel, " \t\r\n") {
+		if r.Channel == "" || strings.HasPrefix(r.Channel, "#") || strings.HasPrefix(r.Channel, "-") || strings.HasSuffix(r.Channel, "/") || strings.ContainsAny(r.Channel, " \t\r\n*?[]") {
 			return fmt.Errorf("Board config: channel %q must be one exact channel path", r.Channel)
 		}
 		if seen[r.Channel] {

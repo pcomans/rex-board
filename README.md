@@ -11,7 +11,7 @@ Board is authoritative. Local records contain only thread/task bindings, Rex IDs
 - **Conversation-first intake:** a person can ask a question without queuing coding work. Later replies return to the same Lead session.
 - **Board-native work:** claims use specific task IDs and short leases; `needs` controls dependencies. Workers post progress and explicitly `complete`, `fail`, or `block`.
 - **Questions:** a worker blocks with `needs_input`. Its Lead answers in the worker thread and unblocks it when it owns/manages that task.
-- **Owner decisions:** Lead creates a separate decision task and blocks it `awaiting_approval`; the answer becomes the recorded task result.
+- **Owner decisions** use a separate task blocked with `awaiting_approval`. A reply on its configured decision channel wakes the responsible Lead to verify the owner's answer and record it as the result.
 - **Verification:** when dependencies finish, Lead resumes for an integration check. Completed children alone are not proof of a correct integrated result.
 - **Task affinity:** a task keeps its worktree and preferred agent conversation. If that conversation cannot resume, a fresh one starts in the same worktree and reads the entire Board thread.
 - **Bounded execution:** `max_active_agents` limits simultaneous turns across Lead and all workers, not the number of saved conversations or worktrees.
@@ -89,7 +89,11 @@ To remove only Rex integration while keeping Board config, worktrees and branche
 }
 ```
 
-The URL identifies the Board. Scope is included when required by Vercel's noninteractive authentication. Channel paths are exact: no `#` prefix, trailing slash, subtree wildcard, or unlisted production channel. Use a private synthetic channel for development.
+Use an absolute HTTP or HTTPS Board URL and supply the scope when Vercel's noninteractive authentication requires it. List exact channel paths without a `#` prefix, trailing slash or wildcards. Use a private synthetic channel for development.
+
+Leads, workers and reviewers share `default_agent`. A worker task's `agent` label can override that choice for the task. Run `rex config reload` after changing the connection. The watcher stops listening to removed channels. Removing the Board configuration or loading an invalid one stops all Board listeners. Setting `background = false` in `settings.lua` and reloading stops the watcher and subagent monitor.
+
+Each Board URL and team scope has its own cursors, Lead control folders and task bindings. The watcher looks up a thread directly by its Board identity and root ID. Keep binding files under their original names. The watcher ignores renamed copies when scanning for work. If it cannot read a binding, it holds the affected event for replay and pauses new claims until it can verify capacity again. When upgrading from an older version, rex-board preserves records without a Board identity. If a thread already has such a record, the watcher logs its path and skips the thread to avoid opening a duplicate or assigning the checkout to the wrong Board.
 
 Task labels:
 
@@ -107,9 +111,9 @@ Task labels:
 
 ### Intake and promotion
 
-Lead reads the whole original thread. If it only needs an answer, it replies as its own profile and remains available for follow-up. If it needs coding work, Lead creates small worker tasks first, with routing/parent labels, and promotes the original thread with its `needs` already installed. Parent completion requires the final integration check.
+The dispatcher sets `BOARD_PROFILE` for each agent so the CLI uses the assigned identity automatically. Lead reads the whole original thread. If it only needs an answer, it replies as its own profile and remains available for follow-up. If it needs coding work, Lead creates small worker tasks first, with routing/parent labels, and promotes the original thread with its `needs` already installed. Parent completion requires the final integration check. The Lead is instructed to request missing evidence or arrange a follow-up and leave the parent open when verification fails. Board itself does not evaluate the proof.
 
-Leads can coordinate by replying in each other’s configured Board threads and using full @handles. A reply wakes the Lead for that thread. There is no global mention listener.
+Leads can coordinate by replying in each other’s configured Board threads and using full @handles. A reply wakes the Lead for that thread. The dispatcher checks the full actor identity before suppressing a self-reply. If several decisions arrive during one turn, the next prompt includes each distinct decision thread. There is no global mention listener.
 
 For example, create a review after the implementation task exists.
 
@@ -119,19 +123,35 @@ vercel board tasks create work "Review the implementation" \
   --label source_task="$implementation" --needs "$implementation"
 ```
 
-The dispatcher waits until the implementation is complete and safely archived in the same repository. The reviewer gets a separate branch and checkout from the retained implementation branch. Missing dependencies, bindings, or branches leave the review unclaimed.
+The dispatcher waits until the implementation is complete and safely archived in the same repository. It records the implementation commit after saving any WIP. The reviewer gets a separate branch and checkout at that exact commit, even if the implementation branch moves later. A retry can reuse a review branch only when the same task created it and its tip still matches the recorded commit. Missing dependencies, bindings, branches or commit information leave the review unclaimed.
 
 Worker failure leaves the checkout available for in-place reopen. Parent dependencies do not become ready on failed/canceled children; Lead must reopen, fix or revise the plan.
 
 ### Capacity and resume
 
-There is one kernel-locked watcher/dispatcher per machine. Durable worktrees are unlimited; active execution is bounded. An idle conversation without a claim releases its slot. An agent holding a claim keeps its slot between turns. Starting or restoring always requires capacity. Replayed Board events are idempotent through task/thread bindings.
+The [execution and recovery map](BOARD_EXECUTION.md) describes how events, retries and restarts reach the same ownership checks. The watcher rereads a Lead thread before launching or waking it, including when an older discussion has become a task. A parent ready for integration needs a confirmed claim even on first sight. The watcher records the reservation together with the claim.
+
+There is one kernel-locked watcher/dispatcher per machine. Durable worktrees are unlimited; active execution is bounded. An idle conversation without a claim releases its slot. An agent holding a claim keeps its slot between turns. Queued replies to that agent do not need another free slot. Starting or restoring always requires capacity. Before starting a queued Lead, the dispatcher rereads the thread and skips tasks claimed elsewhere. Replayed Board events are idempotent through task/thread bindings.
+
+If the configured agent command is missing, the watcher refuses to open a managed tab. A managed agent waits until the watcher saves its Rex tab IDs. If Rex never confirms a prompt send, the watcher holds the slot and waits for new working or done activity in that pane. An idle pane alone cannot confirm delivery. If the slot stays occupied, inspect the tab and Board thread. Once it is safe to close the tab, close it and post a new reply if work is still needed.
+
+Only the watcher recovers interrupted launches. Running `rex-board refresh` updates labels and leaves launches alone. The watcher checks the time of each Rex status against the start of the turn and the last status it accepted for that pane. A delayed completion from an earlier turn cannot free the current slot.
+
+The watcher saves each channel’s starting cursor before listening for events. It uses that same cursor if it restarts before handling the first event. If the checkpoint is unreadable or empty, it logs the problem and retries. Seeing the same blocked decision again does not wake the Lead. A new reply or another block after the decision reopens can wake it.
+
+After reconnecting, the dispatcher pauses new claims if it cannot verify which managed panes are occupied. After a failed event or startup listing, the watcher discards buffered events from that connection and retries from the saved replay point. A failed claim triggers a fresh read of that task after a delay.
+
+Each owned claim renews independently of checkout and dispatch work. Board assigns a new claim number (epoch) each time a task is claimed, even by the same profile. The watcher checks the full actor and epoch before resuming or renewing a claim and checks the renewal response again. The watcher identifies the agent in its managed pane and tracks that process through macOS. An idle agent can renew. If the agent exits or the watcher cannot verify it, the shell left in the tab cannot extend the lease. Exit alone never completes a task.
+
+If renewal is ambiguous, rex-board checks ownership again. A different owner, a new epoch or an expired lease triggers closure of the managed tab. Editing the role label cannot prevent cancellation from reaching the original tab. If Rex cannot confirm closure, the old claim still occupies a slot and cannot receive work. A cleanup request cannot override this check. If a claim ends while Rex is opening a replacement tab, the watcher rejects the replacement, asks Rex to close only that tab and keeps the checkout. If closure fails, the watcher remembers that tab across restarts and retries until Rex confirms closure. The slot stays occupied in the meantime.
+
+Closing a Lead tab keeps its conversation available for a later authorized reply. Closing a worker tab keeps its checkout for recovery. After a slow checkout the watcher checks Board again before starting the agent. It reuses a verified interrupted checkout and leaves an uncertain one for inspection. Before resuming, the dispatcher verifies the repository, branch, worktree and claim. It ignores status reports from other panes and leaves an unrecognized foreground program alone when a reply arrives.
 
 ### Archive versus delete
 
-A completed worker uses safe archival: uncommitted work becomes a WIP commit, the worktree is removed, its tab closes and its branch remains. Existing git-state/process refusals are honored.
+A completed worker keeps its branch. Archival saves uncommitted work in a WIP commit and removes the checkout only when Git and process checks allow it. If the checkout is busy or its use cannot be verified, it stays in place.
 
-Deletion is separate and destructive. Use **Board: Delete Current Worktree**, or request it with `cleanup=delete`. A minimized, nonfocused Rex dialog shows uncommitted/unpushed work and warns that ignored files are also removed. After checking the branch, worktree path, processes, and any current Board deletion request, the local user types `delete`; only then is the checkout removed. Branches and Board history remain. Cancellation alone never triggers deletion.
+Deletion is separate and destructive. Use **Board: Delete Current Worktree**, or request it with `cleanup=delete`. A minimized, nonfocused Rex dialog shows uncommitted and unpushed work and warns that ignored files are also removed. Type `delete` to confirm locally. Rex-board rechecks the branch, worktree path, processes and any current Board deletion request. It also compares HEAD, staged changes and file contents before and after confirmation, including untracked and ignored files. This can take time on large checkouts. Changes during confirmation cancel deletion. Branches and Board history remain. If the task becomes ready again, this dispatcher leaves it unclaimed and continues processing other tasks without recreating the deleted checkout.
 
 ## Commands
 
@@ -146,6 +166,8 @@ rex-board version
 `status` reads local configuration and records only.
 
 ## Development and verification
+
+The [acceptance plan](TEST_PLAN.md) maps each requirement to a check and its expected outcome. Record the tested commit, outcomes and remaining gaps in the pull request.
 
 ```sh
 ./build.sh

@@ -19,13 +19,38 @@ func (a *App) stateFile(repo, name string) string {
 // workspaces reads every record that can be read, by file name. A broken
 // record is left out: nothing can act on a workspace it can't read.
 func (a *App) workspaces() []*records.Record {
-	var list []*records.Record
-	for _, f := range records.All(a.state) {
-		if r, ok := records.Read(f); ok {
-			list = append(list, r)
-		}
-	}
+	list, _ := a.scanWorkspaces()
 	return list
+}
+
+// Ordinary workspace views can use partial results. Capacity decisions
+// need to know if a Board record could be hiding an occupied slot.
+func (a *App) scanWorkspaces() ([]*records.Record, error) {
+	files, err := records.List(a.state)
+	if err != nil {
+		return nil, err
+	}
+	var list []*records.Record
+	var unknown error
+	for _, f := range files {
+		r, err := records.Load(f)
+		if strings.HasPrefix(filepath.Base(f), "board--") {
+			if err != nil {
+				unknown = fmt.Errorf("read Board binding %s: %w", f, err)
+			} else if r.Has("board_identity") && (r.Str("board_thread") == "" || r.Str("board_channel") == "") {
+				unknown = fmt.Errorf("incomplete Board binding %s", f)
+				continue
+			}
+		}
+		if err != nil {
+			continue
+		}
+		if r.Has("board_identity") && !canonicalBinding(r) {
+			continue
+		}
+		list = append(list, r)
+	}
+	return list, unknown
 }
 
 // active lists the workspaces open in a tab.

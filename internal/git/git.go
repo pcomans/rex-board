@@ -3,6 +3,7 @@
 package git
 
 import (
+	"crypto/sha256"
 	"errors"
 	"os"
 	"os/exec"
@@ -13,6 +14,22 @@ import (
 
 	"github.com/pcomans/rex-board/internal/run"
 )
+
+// IndexDigest includes staged content that may differ from both HEAD and
+// the files on disk. Reading the index through git avoids its stat cache.
+func IndexDigest(dir string) ([sha256.Size]byte, error) {
+	h := sha256.New()
+	for _, args := range [][]string{{"rev-parse", "HEAD"}, {"ls-files", "--stage", "-z"}} {
+		c := cmd(dir, args)
+		c.Stdout = h
+		if err := c.Run(); err != nil {
+			return [sha256.Size]byte{}, err
+		}
+	}
+	var sum [sha256.Size]byte
+	copy(sum[:], h.Sum(nil))
+	return sum, nil
+}
 
 func cmd(dir string, a []string) *exec.Cmd {
 	return exec.Command("git", append([]string{"-C", dir}, a...)...)
@@ -58,6 +75,11 @@ func OriginURL(repo string) (string, bool) {
 func ValidBranchName(name string) bool {
 	_, ok := run.Output(exec.Command("git", "check-ref-format", "--branch", name))
 	return ok
+}
+
+// BranchTip resolves a local branch without consulting a remote or a tag.
+func BranchTip(repo, branch string) (string, bool) {
+	return output(repo, "rev-parse", "--verify", "refs/heads/"+branch+"^{commit}")
 }
 
 // HasBranch is true if the repo has the local branch.

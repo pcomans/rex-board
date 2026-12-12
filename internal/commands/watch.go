@@ -55,6 +55,9 @@ type watcher struct {
 	real      []string            // their folders, symlinks resolved, as file changes name them
 	recsAt    time.Time           // the state folder's time when recs were read
 	snapDue   <-chan time.Time    // when the snapshot is to be saved, after layout changes
+	reloads   <-chan []string
+	stopping  bool
+	uncertain map[string]bool // managed panes with unknown occupancy on reconnect
 	staleDays float64
 }
 
@@ -68,17 +71,30 @@ func (a *App) newWatcher() *watcher {
 
 // Watch is the background process. One instance.
 func (a *App) Watch() Status {
-	if a.board != nil {
-		defer a.board.Stop()
-	}
+	defer func() {
+		if a.board != nil {
+			a.board.Stop()
+		}
+	}()
 	if _, ok := a.onlyOne("watch"); !ok {
 		return Status{}
+	}
+	a.leaseRex = a.rex
+	w := a.newWatcher()
+	if err := os.MkdirAll(a.state+"/reload", 0o700); err != nil {
+		return failure(err)
+	}
+	var ok bool
+	w.reloads, ok = fsevents.Follow(a.state+"/reload", 0.1)
+	if !ok {
+		a.logf("cannot watch for Board configuration reloads")
 	}
 	pidfile := a.state + "/watch.pid"
 	pid := fmt.Sprint(os.Getpid())
 	if err := writeLine(pidfile, pid); err != nil {
 		return failure(err)
 	}
+	defer os.Remove(pidfile)
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	go func() {
@@ -86,12 +102,13 @@ func (a *App) Watch() Status {
 		if readTrim(pidfile) == pid {
 			os.Remove(pidfile) // exiting either way
 		}
+		a.boardMu.Lock()
 		if a.board != nil {
 			a.board.Stop()
 		}
+		a.boardMu.Unlock()
 		os.Exit(1)
 	}()
-	w := a.newWatcher()
 	files, ok := fsevents.Follow(a.ws, 5)
 	if !ok {
 		a.logf("can't follow file changes in %s; changed files won't count as activity", a.ws)
@@ -100,10 +117,11 @@ func (a *App) Watch() Status {
 		// $REX_BOARD_REX stands in for Rex: no events to follow, and the
 		// real server is never dialed. Rounds and file changes go on.
 		w.follow(nil, files)
+		return Status{}
 	}
 	base, last := a.rex, rex.Answered
 	invalid := func(typ string) { a.logf("skipping malformed %s events from Rex", typ) }
-	for {
+	for !w.stopping {
 		c, answer := rex.Follow(invalid)
 		if answer != last {
 			switch answer {
@@ -121,8 +139,12 @@ func (a *App) Watch() Status {
 		w.rex = base.Over(c)
 		w.follow(c.Events, files)
 		c.Close()
+		if w.stopping {
+			break
+		}
 		w.wait(files, 5*time.Second) // a server that drops each connection isn't redialed in a loop
 	}
+	return Status{}
 }
 
 // wait notes file changes for d, while there's no server to tell.
@@ -132,8 +154,35 @@ func (w *watcher) wait(files <-chan []string, d time.Duration) {
 		select {
 		case b := <-files:
 			w.filesChanged(b, false)
+		case <-w.reloads:
+			w.reloadBoard()
+			if w.stopping {
+				return
+			}
 		case <-end:
 			return
+		}
+	}
+}
+
+func (w *watcher) reloadBoard() {
+	data, err := os.ReadFile(w.state + "/reload/config")
+	if err != nil {
+		w.logf("Board reload: %v", err)
+		return
+	}
+	old := w.board
+	w.stopping = len(data) == 0
+	if err := w.loadBoard(string(data)); err != nil {
+		w.logf("Board disabled on reload: %v", err)
+	}
+	if old != nil {
+		for _, r := range w.workspaces() {
+			if old.routed(r) && hasLocalClaim(r) && (w.board == nil || !w.board.routed(r)) {
+				if err := w.expireLease(r.File, leaseOwner(r), r.Str("board_until")); err != nil {
+					w.logf("retiring claim: %v", err)
+				}
+			}
 		}
 	}
 }
@@ -148,13 +197,13 @@ func (w *watcher) follow(events <-chan rex.Event, files <-chan []string) {
 	tick := time.NewTicker(roundEvery())
 	defer tick.Stop()
 	var boardFeed <-chan boardInput
-	var renew <-chan time.Time
-	if w.board != nil {
-		boardFeed = w.board.Start(w.App)
-		t := time.NewTicker(time.Duration(w.board.config.RenewSeconds) * time.Second)
-		renew = t.C
-		defer t.Stop()
+	connect := func() {
+		boardFeed = nil
+		if w.board != nil {
+			boardFeed = w.board.Start(w.App)
+		}
 	}
+	connect()
 	for {
 		select {
 		case e, ok := <-events:
@@ -164,15 +213,21 @@ func (w *watcher) follow(events <-chan rex.Event, files <-chan []string) {
 			w.handle(e)
 		case b := <-files:
 			w.filesChanged(b, true)
+		case <-w.reloads:
+			w.reloadBoard()
+			if w.stopping {
+				return
+			}
+			w.resync()
+			connect()
 		case in := <-boardFeed:
 			w.handleBoard(in)
-		case <-renew:
-			w.renewBoardClaims()
 		case <-tick.C:
 			w.round()
 		case <-w.snapDue:
 			w.snapDue = nil
 			w.saveSnapshot(w.readTabs())
+			w.checkResumes()
 		}
 	}
 }
@@ -195,7 +250,7 @@ func (w *watcher) round() {
 // tabs with "name · PR#123 open", once.
 func (a *App) Refresh() Status {
 	w := a.newWatcher()
-	w.resync()
+	w.refreshActivity()
 	w.relabelAll()
 	return Status{}
 }
@@ -318,30 +373,75 @@ func (w *watcher) workspaceOfBlock(sid, bid string) *records.Record {
 	}
 }
 
-// resync reads what can't be followed from where it was: each workspace
-// agent's state as Rex holds it now.
-func (w *watcher) resync() {
+// refreshActivity samples the activity used by tab labels.
+func (w *watcher) refreshActivity() {
 	for _, r := range w.activeCached() {
 		sid := r.Str("session_id")
 		if win, ok := w.window(sid, r.Str("window_id")); ok {
 			w.noteActivity(r, agentActive(w.rex, sid, win.Blocks()))
-			if r.Str("board_thread") != "" && (r.Str("board_running") == "true" || r.Str("board_reserved") == "true") {
-				blocks := win.Blocks()
-				alive := false
-				if len(blocks) > 0 {
-					if p, ok := w.rex.PaneProcess(sid, blocks[0]); ok && p.Foreground != nil {
-						name, _, found := readProcessesForBoard(w, p.Foreground.PID)
-						alive = found && name == r.Str("agent")
+		}
+	}
+}
+
+// Only the serialized watch loop can conclude that an unpublished launch
+// was interrupted. A separate refresh may see it while Rex is opening it.
+func (w *watcher) resync() {
+	w.refreshActivity()
+	w.uncertain = make(map[string]bool)
+	if w.board != nil {
+		for _, r := range w.workspaces() {
+			if !w.board.routed(r) {
+				continue
+			}
+			if r.Has("board_launch") && r.Str("status") != "active" {
+				// No publication means the wrapper cannot start an agent.
+				w.cancelLaunch(r)
+				w.board.retryTask(r.Str("board_channel"), r.Str("board_thread"))
+			}
+			if orphanReservation(r) {
+				if err := records.Update(r.File, func(cur *records.Record) {
+					if orphanReservation(cur) {
+						cur.SetString("board_reserved", "false")
 					}
-				}
-				if !alive {
-					_ = records.Update(r.File, func(r *records.Record) {
-						r.SetString("board_running", "false")
-						r.SetString("board_reserved", "false")
-						r.SetString("board_need_resume", "true")
-					})
+				}); err != nil {
+					w.logf("Board reservation: %v", err)
 				}
 			}
+			if r.Str("board_pending_notice") == "true" || (r.Str("status") == "active" && r.Str("board_need_prompt") == "true") {
+				w.board.retryTask(r.Str("board_channel"), r.Str("board_thread"))
+			}
+		}
+	}
+	for _, r := range w.activeCached() {
+		sid := r.Str("session_id")
+		if w.board == nil || !w.board.routed(r) {
+			continue
+		}
+		win, _ := w.window(sid, r.Str("window_id"))
+		blocks := managedBlocks(r, win)
+		name, known := w.foregroundAgent(sid, blocks)
+		if !known || (name != "" && name != r.Str("agent")) {
+			w.uncertain[r.File] = true
+			continue
+		}
+		if r.Str("board_need_prompt") == "true" {
+			continue
+		}
+		if name != "" && len(blocks) == 1 {
+			states, ok := w.rex.ProgramStatus(sid, blocks[0])
+			if ok && len(states) == 1 {
+				w.applyBoardStatus(r, blocks[0], states[0])
+			}
+		}
+		if deliveryPending(r) {
+			continue
+		}
+		if name == "" && (r.Str("board_running") == "true" || r.Str("board_reserved") == "true") {
+			_ = records.Update(r.File, func(r *records.Record) {
+				r.SetString("board_running", "false")
+				r.SetString("board_reserved", "false")
+				r.SetString("board_need_resume", "true")
+			})
 		}
 	}
 }

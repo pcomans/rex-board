@@ -13,6 +13,7 @@ import (
 	"github.com/pcomans/rex-board/internal/claude"
 	"github.com/pcomans/rex-board/internal/fx"
 	"github.com/pcomans/rex-board/internal/lines"
+	"github.com/pcomans/rex-board/internal/records"
 	"github.com/pcomans/rex-board/internal/rex"
 	"github.com/pcomans/rex-board/internal/run"
 	paneview "github.com/pcomans/rex-board/internal/view"
@@ -22,6 +23,23 @@ import (
 // Rex starts from init.lua can be killed by Rex later, so the config calls
 // this instead. Each exits at once if a copy is already running.
 func (a *App) Start() Status {
+	// Rex runs start on config reload. Notify the lock holder as well as
+	// starting a watcher if none exists. No PID lookup or signaling.
+	if err := os.MkdirAll(a.state+"/reload", 0o700); err != nil {
+		return failure(err)
+	}
+	path := a.boardConfigPath()
+	disabled := os.Getenv("REX_BOARD_BACKGROUND") == "0"
+	if disabled {
+		path = ""
+	}
+	if err := records.WriteFile(a.state+"/reload/config", []byte(path)); err != nil {
+		return failure(err)
+	}
+	if disabled {
+		a.stopSubagents()
+		return Status{}
+	}
 	run.Detach(a.self, "watch")
 	if os.Getenv("REX_BOARD_SUBAGENTS") == "1" {
 		run.Detach(a.self, "subagents")

@@ -159,9 +159,6 @@ func (a *App) reconcileOnce(now *tabs) {
 	}
 	var candidates []*records.Record
 	for _, r := range a.active() {
-		if r.Str("board_role") == "lead" {
-			continue // control folders aren't worktrees; Board owns their lifecycle
-		}
 		if now.state(r.Str("session_id"), r.Str("window_id")) == "gone" {
 			candidates = append(candidates, r)
 		}
@@ -174,7 +171,7 @@ func (a *App) reconcileOnce(now *tabs) {
 	again := a.readTabs()
 	for _, c := range candidates {
 		r, ok := records.Read(c.File)
-		if !ok || r.Str("status") != "active" {
+		if !ok || r.Str("status") != "active" || r.Str("window_id") != c.Str("window_id") || r.Str("session_id") != c.Str("session_id") {
 			continue // archived, restored or forgotten meanwhile
 		}
 		name := r.Str("name")
@@ -205,6 +202,24 @@ func (a *App) reconcileOnce(now *tabs) {
 // tabClosed keeps or archives a workspace whose tab has closed.
 func (a *App) tabClosed(r *records.Record) error {
 	name, dir, repo := r.Str("name"), r.Str("path"), r.Str("repo")
+	if r.Str("board_role") == "worker" || r.Str("board_role") == "lead" {
+		// A closed terminal is not a completion event. Keep the branch binding
+		// and the checkout until Board authorizes archival or a new turn.
+		return records.Update(r.File, func(cur *records.Record) {
+			if cur.Str("window_id") != r.Str("window_id") || cur.Str("session_id") != r.Str("session_id") || cur.Str("status") != "active" {
+				return
+			}
+			resume := !deliveryPending(cur) || cur.Str("board_pending_notice") == "true"
+			closedAt(cur, "closed", epoch.Now())
+			cur.SetNull("board_launch")
+			cur.SetNull("board_send_at")
+			cur.SetNull("board_need_prompt")
+			cur.SetNull("board_block")
+			cur.SetString("board_running", "false")
+			cur.SetString("board_reserved", "false")
+			cur.SetString("board_need_resume", fmt.Sprint(resume))
+		})
+	}
 	if err := recordBranch(r); err != nil {
 		return fmt.Errorf("can't note its branch (%v)", err)
 	}

@@ -44,6 +44,10 @@ func (a *App) openLabeledWorkspace(repo, label, name, dir string, command []stri
 	// Keep the tab when the agent exits (Ctrl-C, /exit, a crash): drop into a
 	// shell in the workspace instead, so only the user closes the tab.
 	cmd := append([]string{"sh", "-c", `"$@"; exec "${SHELL:-/bin/zsh}" -l`, "rex-board-agent"}, command...)
+	return a.openRexCommand(repo, label, name, dir, cmd)
+}
+
+func (a *App) openRexCommand(repo, label, name, dir string, cmd []string) (sid, wid string, ok bool) {
 	if sid = a.repoSession(repo); sid != "" {
 		wid, ok = a.rex.NewWindow(sid, tabMark+" "+name, dir, cmd)
 		return sid, wid, ok
