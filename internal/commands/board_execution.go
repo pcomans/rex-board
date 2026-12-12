@@ -143,7 +143,7 @@ func (w *watcher) dispatchLead(r *records.Record) error {
 	if r.Str("board_pending_notice") != "true" && turn != acquireClaim {
 		return nil
 	}
-	return w.notifyHeldBinding(r, hasLocalClaim(r))
+	return w.wakeBinding(r)
 }
 
 // An idle event or failed resume can arrive after a promotion. Read the
@@ -196,4 +196,24 @@ func (w *watcher) preparedCheckout(r *records.Record) bool {
 		return head == source && r.Str("board_review_created") == r.Str("branch")
 	}
 	return true
+}
+
+// A claimed worker can be idle between turns. Its lease still consumes
+// capacity, and delivering a reply to it doesn't need a second slot.
+func holdsBoardSlot(r *records.Record) bool {
+	return r.Str("board_thread") != "" && (r.Str("board_running") == "true" || r.Str("board_reserved") == "true" ||
+		hasLocalClaim(r) || rollbackPending(r) || deliveryPending(r))
+}
+
+func (w *watcher) turnSlotsUsed() int {
+	n := 0
+	for _, r := range w.workspaces() {
+		if w.uncertain[r.File] && r.Str("status") == "active" {
+			return w.board.config.MaxActive
+		}
+		if holdsBoardSlot(r) {
+			n++
+		}
+	}
+	return n
 }

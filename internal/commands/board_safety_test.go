@@ -556,7 +556,7 @@ func TestQueuedLeadRechecksPromotion(t *testing.T) {
 	if err := w.processBoardTask(task); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.notifyBoardConversation("parent"); err != nil {
+	if err := w.notifyReply("parent", ""); err != nil {
 		t.Fatal(err)
 	}
 	w.processNextBoardTasks()

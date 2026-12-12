@@ -201,7 +201,7 @@ func TestLeadDisappearsAndReplyRacesPromotion(t *testing.T) {
 		reads++
 		return []byte(`{"id":"msg_running","channel":"work","task":{"state":"claimed","epoch":2,"claim":{"actor":"another","until":"2099-01-01T00:00:00Z"}}}`), nil
 	}
-	if err := w.notifyBoardConversation(r.Str("board_thread")); err != nil {
+	if err := w.notifyReply(r.Str("board_thread"), ""); err != nil {
 		t.Fatal(err)
 	}
 	if reads != 1 || s.called("new") != 0 || s.called("send") != 0 {

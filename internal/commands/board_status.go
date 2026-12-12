@@ -2,6 +2,8 @@ package commands
 
 import (
 	"fmt"
+	"path/filepath"
+	"slices"
 
 	"github.com/pcomans/rex-board/internal/records"
 	"github.com/pcomans/rex-board/internal/rex"
@@ -124,7 +126,7 @@ func (w *watcher) processNextBoardTasks() {
 			continue
 		}
 		if r.Str("board_pending_notice") == "true" && r.Str("status") != "archived" && r.Str("status") != "deleted" {
-			if err := w.notifyBoardConversation(r.Str("board_thread")); err != nil {
+			if err := w.dispatchNotice(r); err != nil {
 				w.logf("Board pending notice %s: %v", r.Str("name"), err)
 			}
 			continue
@@ -191,5 +193,75 @@ func (w *watcher) retryResume(r *records.Record) {
 	states, ok := w.rex.ProgramStatus(sid, blocks[0])
 	if ok && len(states) == 1 && states[0].State == "idle" {
 		w.boardAgentStatus(sid, blocks[0], r, states[0])
+	}
+}
+
+// A floating cleanup dialog or a user's split pane cannot speak for the
+// managed conversation. Never guess which split is the original terminal.
+func managedBlocks(r *records.Record, win rex.Window) []string {
+	var tiled []string
+	for _, layer := range win.Layers {
+		if layer.Kind != "tiled" {
+			continue
+		}
+		for _, b := range layer.Blocks {
+			tiled = append(tiled, b.ID)
+		}
+	}
+	if id := r.Str("board_block"); id != "" {
+		if slices.Contains(tiled, id) {
+			return []string{id}
+		}
+		return nil
+	}
+	if len(tiled) != 1 {
+		return nil
+	}
+	return tiled
+}
+
+// Only an identified agent or an idle wrapper shell is safe to act on.
+func (w *watcher) foregroundAgent(sid string, blocks []string) (string, bool) {
+	if len(blocks) == 0 {
+		return "", false
+	}
+	p, ok := w.rex.PaneProcess(sid, blocks[0])
+	if !ok || p.Foreground == nil {
+		return "", false
+	}
+	pid := p.Foreground.PID
+	procs, ok := readProcesses()
+	if !ok || len(procs.args[pid]) == 0 {
+		return "", false
+	}
+	name, _, found := procs.agentIn(w.loadAgents(), pid)
+	return name, found || idleLoginShell(procs, pid)
+}
+
+// The managed wrapper execs the login shell with -l on exit.
+// A foreground editor, a shell script or a shell with jobs is not idle.
+func idleLoginShell(p processes, pid int) bool {
+	args := p.args[pid]
+	if len(args) != 2 || args[1] != "-l" || len(p.children[pid]) != 0 {
+		return false
+	}
+	switch filepath.Base(args[0]) {
+	case "bash", "zsh", "fish", "sh", "ksh":
+		return true
+	}
+	return false
+}
+
+// A failed CLI resume may return to the shell without any status event.
+// Recheck once with the normal post-layout snapshot, never on a polling loop.
+func (w *watcher) checkResumes() {
+	if w.board == nil {
+		return
+	}
+	for _, r := range w.activeCached() {
+		if r.Str("board_need_prompt") != "true" || !w.board.routed(r) {
+			continue
+		}
+		w.retryResume(r)
 	}
 }

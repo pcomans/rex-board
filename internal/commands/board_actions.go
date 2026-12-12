@@ -15,7 +15,6 @@ import (
 	"github.com/pcomans/rex-board/internal/git"
 	"github.com/pcomans/rex-board/internal/records"
 	"github.com/pcomans/rex-board/internal/repos"
-	"github.com/pcomans/rex-board/internal/rex"
 )
 
 func terminalTaskState(state string) bool {
@@ -74,26 +73,6 @@ func (w *watcher) nextProfile(role string) string {
 		}
 	}
 	return ""
-}
-
-// A claimed worker can be idle between turns. Its lease still consumes
-// capacity, and delivering a reply to it doesn't need a second slot.
-func holdsBoardSlot(r *records.Record) bool {
-	return r.Str("board_thread") != "" && (r.Str("board_running") == "true" || r.Str("board_reserved") == "true" ||
-		hasLocalClaim(r) || rollbackPending(r) || deliveryPending(r))
-}
-
-func (w *watcher) turnSlotsUsed() int {
-	n := 0
-	for _, r := range w.workspaces() {
-		if w.uncertain[r.File] && r.Str("status") == "active" {
-			return w.board.config.MaxActive
-		}
-		if holdsBoardSlot(r) {
-			n++
-		}
-	}
-	return n
 }
 
 func (w *watcher) ensureLead(channel, threadID, taskID string) error {
@@ -225,10 +204,10 @@ func (w *watcher) processWorkerTask(t board.TaskView) error {
 			return w.openWorker(r)
 		}
 		if r.Str("board_pending_notice") == "true" && r.Str("status") == "active" && r.Str("board_need_prompt") != "true" && r.Str("board_running") != "true" {
-			return w.notifyBoardConversation(t.ID())
+			return w.dispatchNotice(r)
 		}
 		if r.Str("board_need_resume") == "true" {
-			if err := w.notifyExistingBinding(r); err != nil {
+			if err := w.wakeBinding(r); err != nil {
 				return err
 			}
 			return records.Update(r.File, func(r *records.Record) { r.SetString("board_need_resume", "false") })
@@ -356,7 +335,7 @@ func (w *watcher) openWorker(r *records.Record) error {
 		}
 		return nil
 	}
-	return w.resumeManagedBinding(r)
+	return w.restartManagedBinding(r)
 }
 
 func integrationReady(t board.TaskView) bool {
@@ -393,144 +372,6 @@ func (w *watcher) processLeadTask(t board.TaskView) error {
 		return w.dispatchLead(r)
 	}
 	return nil
-}
-
-func (w *watcher) processDecisionTask(t board.TaskView) error {
-	return w.notifyParent(t, "", true)
-}
-
-// A listing describes a state, not a new request for attention. Remember the
-// transition per child on the parent even after the pending wake is consumed.
-// A later claim has its own epoch. Replies are independent of task changes.
-func (w *watcher) notifyParent(t board.TaskView, reply string, decision bool) error {
-	parent := w.bindingByThread(t.Label("parent"))
-	if parent == nil || parent.Str("board_role") != "lead" || terminalTaskState(parent.Str("board_task_state")) {
-		return nil
-	}
-	key := "board_child_state_" + t.ID()
-	replyKey := "board_child_reply_" + t.ID()
-	if decision && t.Task.State != "blocked" {
-		if !parent.Has(key) {
-			return nil
-		}
-		return records.Update(parent.File, func(cur *records.Record) { cur.SetNull(key) })
-	}
-	transition := fmt.Sprintf("%s/%d", t.Task.State, t.Task.Epoch)
-	if (reply == "" && parent.Str(key) == transition) || (reply != "" && parent.Str(replyKey) == reply) {
-		if parent.Str("board_pending_notice") == "true" {
-			return w.dispatchLead(parent)
-		}
-		return nil
-	}
-	// Persist the reason and the pending wake together. If dispatch fails,
-	// replay can retry the pending wake without creating a second one.
-	if err := records.Update(parent.File, func(cur *records.Record) {
-		cur.SetString(key, transition)
-		cur.SetString("board_pending_notice", "true")
-		if reply != "" {
-			cur.SetString(replyKey, reply)
-		}
-		if decision {
-			pending := strings.Fields(cur.Str("board_decision_notice"))
-			if !slices.Contains(pending, t.ID()) {
-				cur.SetString("board_decision_notice", strings.Join(append(pending, t.ID()), " "))
-			}
-		}
-	}); err != nil {
-		return err
-	}
-	return w.notifyBoardConversation(parent.Str("board_thread"))
-}
-
-func (w *watcher) notifyBoardConversation(id string) error {
-	return w.notifyReply(id, "")
-}
-
-func (w *watcher) notifyReply(id, reply string) error {
-	r := w.bindingByThread(id)
-	if r == nil || !w.board.routed(r) || r.Str("status") == "deleted" || terminalTaskState(r.Str("board_task_state")) {
-		return nil
-	}
-	if reply != "" && r.Str("board_sent_notice") == reply {
-		return nil
-	}
-	if r.Str("board_pending_notice") != "true" || (reply != "" && reply != r.Str("board_notice_id")) {
-		if err := records.Update(r.File, func(cur *records.Record) {
-			cur.SetString("board_pending_notice", "true")
-			if reply != "" {
-				cur.SetString("board_notice_id", reply)
-			}
-		}); err != nil {
-			return err
-		}
-		r.SetString("board_pending_notice", "true")
-	}
-	if rollbackPending(r) || deliveryPending(r) {
-		return nil
-	}
-	if r.Str("board_role") == "lead" {
-		return w.dispatchLead(r)
-	}
-	_, turn, err := w.board.currentExecution(r)
-	if err != nil {
-		return err
-	}
-	if turn != ownedTurn {
-		if parent := w.bindingByThread(r.Str("board_parent")); r.Str("board_role") == "worker" && parent != nil && parent.Str("board_role") == "lead" {
-			if err := w.notifyBoardConversation(parent.Str("board_thread")); err != nil {
-				return err
-			}
-			return records.Update(r.File, func(r *records.Record) { r.SetString("board_pending_notice", "false") })
-		}
-		return nil // fenced until a ready transition and fresh claim
-	}
-	return w.notifyExistingBinding(r)
-}
-
-func (w *watcher) notifyExistingBinding(r *records.Record) error {
-	return w.notifyHeldBinding(r, false)
-}
-
-func (w *watcher) notifyHeldBinding(r *records.Record, held bool) error {
-	if deliveryPending(r) || r.Str("board_running") == "true" || (!held && r.Str("board_reserved") == "true") {
-		return nil
-	}
-	if !held && !holdsBoardSlot(r) && w.turnSlotsUsed() >= w.board.config.MaxActive {
-		return nil
-	}
-	if r.Str("status") != "active" {
-		return w.resumeManagedBinding(r)
-	}
-	win, ok := w.rex.SessionView(r.Str("session_id"))
-	if !ok {
-		return fmt.Errorf("can't read managed tab")
-	}
-	window, ok := rexWindow(win, r.Str("window_id"))
-	if !ok {
-		return fmt.Errorf("managed tab isn't open")
-	}
-	blocks := managedBlocks(r, window)
-	if len(blocks) == 0 {
-		return fmt.Errorf("managed tab has no agent pane")
-	}
-	name, known := w.foregroundAgent(r.Str("session_id"), blocks)
-	if !known || (name != "" && name != r.Str("agent")) {
-		return fmt.Errorf("cannot verify managed agent process")
-	}
-	if name == "" {
-		if len(window.Blocks()) != 1 {
-			return fmt.Errorf("refusing to restart a shared window")
-		}
-		return w.restartManagedBinding(r)
-	}
-	return w.sendBoardPrompt(r, blocks[0])
-}
-
-func (w *watcher) resumeManagedBinding(r *records.Record) error {
-	if r.Str("status") == "pending" {
-		return nil // Pending launches are driven by authoritative task or root dispatch.
-	}
-	return w.restartManagedBinding(r)
 }
 
 func (w *watcher) restartManagedBinding(r *records.Record) error {
@@ -640,78 +481,4 @@ func (w *watcher) closeLead(r *records.Record) error {
 		w.processNextBoardTasks()
 	}
 	return nil
-}
-
-func rexWindow(view rex.View, id string) (rex.Window, bool) {
-	return rex.FindWindow(view.Windows, id)
-}
-
-// A floating cleanup dialog or a user's split pane cannot speak for the
-// managed conversation. Never guess which split is the original terminal.
-func managedBlocks(r *records.Record, win rex.Window) []string {
-	var tiled []string
-	for _, layer := range win.Layers {
-		if layer.Kind != "tiled" {
-			continue
-		}
-		for _, b := range layer.Blocks {
-			tiled = append(tiled, b.ID)
-		}
-	}
-	if id := r.Str("board_block"); id != "" {
-		if slices.Contains(tiled, id) {
-			return []string{id}
-		}
-		return nil
-	}
-	if len(tiled) != 1 {
-		return nil
-	}
-	return tiled
-}
-
-// Only an identified agent or an idle wrapper shell is safe to act on.
-func (w *watcher) foregroundAgent(sid string, blocks []string) (string, bool) {
-	if len(blocks) == 0 {
-		return "", false
-	}
-	p, ok := w.rex.PaneProcess(sid, blocks[0])
-	if !ok || p.Foreground == nil {
-		return "", false
-	}
-	pid := p.Foreground.PID
-	procs, ok := readProcesses()
-	if !ok || len(procs.args[pid]) == 0 {
-		return "", false
-	}
-	name, _, found := procs.agentIn(w.loadAgents(), pid)
-	return name, found || idleLoginShell(procs, pid)
-}
-
-// The managed wrapper execs the login shell with -l on exit.
-// A foreground editor, a shell script or a shell with jobs is not idle.
-func idleLoginShell(p processes, pid int) bool {
-	args := p.args[pid]
-	if len(args) != 2 || args[1] != "-l" || len(p.children[pid]) != 0 {
-		return false
-	}
-	switch filepath.Base(args[0]) {
-	case "bash", "zsh", "fish", "sh", "ksh":
-		return true
-	}
-	return false
-}
-
-// A failed CLI resume may return to the shell without any status event.
-// Recheck once with the normal post-layout snapshot, never on a polling loop.
-func (w *watcher) checkResumes() {
-	if w.board == nil {
-		return
-	}
-	for _, r := range w.activeCached() {
-		if r.Str("board_need_prompt") != "true" || !w.board.routed(r) {
-			continue
-		}
-		w.retryResume(r)
-	}
 }
