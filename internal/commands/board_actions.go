@@ -64,7 +64,7 @@ func (w *watcher) boardAgent(t board.TaskView) (string, error) {
 func (w *watcher) nextProfile(role string) string {
 	used := map[string]bool{}
 	for _, r := range w.workspaces() {
-		if r.Str("board_profile") != "" && (!terminalTaskState(r.Str("board_task_state")) || hasLocalClaim(r)) {
+		if r.Str("board_profile") != "" && (!terminalTaskState(r.Str("board_task_state")) || hasLocalClaim(r) || rollbackPending(r)) {
 			used[r.Str("board_profile")] = true
 		}
 	}
@@ -81,7 +81,7 @@ func (w *watcher) nextProfile(role string) string {
 // capacity, and delivering a reply to it doesn't need a second slot.
 func holdsBoardSlot(r *records.Record) bool {
 	return r.Str("board_thread") != "" && (r.Str("board_running") == "true" || r.Str("board_reserved") == "true" ||
-		hasLocalClaim(r))
+		hasLocalClaim(r) || rollbackPending(r))
 }
 
 func (w *watcher) turnSlotsUsed() int {
@@ -119,7 +119,7 @@ func (w *watcher) restoreAgentEnvironment(old []string) { w.agentEnv = old }
 func (w *watcher) ensureLead(channel, threadID, taskID string) error {
 	if r := w.bindingByThread(threadID); r != nil {
 		if r.Str("status") == "pending" && r.Str("board_role") == "lead" {
-			return w.openLead(r, false)
+			return w.openQueuedLead(r)
 		}
 		return nil // replayed root events don't create duplicate turns
 	}
@@ -154,6 +154,36 @@ func (w *watcher) ensureLead(channel, threadID, taskID string) error {
 	}
 	if err := r.Write(); err != nil {
 		return err
+	}
+	return w.openLead(r, false)
+}
+
+// A queued discussion can become a task while all slots are occupied.
+// Re-read the root even if the promotion event is still waiting in the tail.
+func (w *watcher) openQueuedLead(r *records.Record) error {
+	if rollbackPending(r) || (!holdsBoardSlot(r) && w.turnSlotsUsed() >= w.board.config.MaxActive) {
+		return nil
+	}
+	t, err := w.board.client.Thread(w.board.ctx, r.Str("board_thread"))
+	if err != nil {
+		w.board.retryTask(r.Str("board_channel"), r.Str("board_thread"))
+		return err
+	}
+	if t.Message.Deleted || t.Message.Channel != r.Str("board_channel") || w.board.config.Role(t) != "lead" {
+		return nil
+	}
+	if t.Task.State != "" {
+		if board.Mark(t.Task.State) == "" || ((t.Task.State == "claimed" || hasLocalClaim(r)) && !t.Task.HeldBy(leaseOwner(r))) {
+			return nil
+		}
+		if terminalTaskState(t.Task.State) || integrationReady(t) {
+			return w.processBoardTask(t)
+		}
+		if err := w.syncBoardBinding(t); err != nil {
+			return err
+		}
+	} else if r.Str("board_task_id") != "" {
+		return nil
 	}
 	return w.openLead(r, false)
 }
@@ -264,6 +294,11 @@ func (w *watcher) processWorkerTask(t board.TaskView) error {
 
 func (w *watcher) startOrResumeWorker(t board.TaskView) error {
 	r := w.bindingByThread(t.ID())
+	// Explicit local deletion leaves a tombstone, not a broken checkout.
+	// Let the ready event checkpoint without recreating or claiming it.
+	if r != nil && r.Str("status") == "deleted" {
+		return nil
+	}
 	if r != nil && (r.Str("board_running") == "true" || r.Str("board_reserved") == "true") {
 		return nil
 	}
@@ -373,6 +408,10 @@ func (w *watcher) openWorker(r *records.Record) error {
 	return w.resumeManagedBinding(r)
 }
 
+func integrationReady(t board.TaskView) bool {
+	return t.Task.State == "ready" && (len(t.Task.Needs) > 0 || t.Task.Epoch > 0)
+}
+
 func (w *watcher) processLeadTask(t board.TaskView) error {
 	r := w.bindingByThread(t.ID())
 	if r == nil {
@@ -404,7 +443,7 @@ func (w *watcher) processLeadTask(t board.TaskView) error {
 	}
 	// A ready parent is claimed only for its post-dependency integration check.
 	// Initial planning/ordinary conversation deliberately uses no worker claim.
-	if t.Task.State == "ready" && (len(t.Task.Needs) > 0 || t.Task.Epoch > 0) && !holdsBoardSlot(r) && w.turnSlotsUsed() < w.board.config.MaxActive {
+	if integrationReady(t) && !holdsBoardSlot(r) && w.turnSlotsUsed() < w.board.config.MaxActive {
 		if err := w.reserveTurn(r); err != nil {
 			return err
 		}
@@ -445,11 +484,14 @@ func (w *watcher) processDecisionTask(t board.TaskView) error {
 
 func (w *watcher) notifyBoardConversation(id string) error {
 	r := w.bindingByThread(id)
-	if r == nil || !w.board.routed(r) || terminalTaskState(r.Str("board_task_state")) {
+	if r == nil || !w.board.routed(r) || r.Str("status") == "deleted" || terminalTaskState(r.Str("board_task_state")) {
 		return nil
 	}
 	if err := records.Update(r.File, func(r *records.Record) { r.SetString("board_pending_notice", "true") }); err != nil {
 		return err
+	}
+	if rollbackPending(r) || (r.Str("board_role") == "lead" && !hasLocalClaim(r) && r.Str("board_task_state") == "claimed") {
+		return nil
 	}
 	if r.Str("board_role") == "worker" || r.Str("board_claim_actor") != "" {
 		t, err := w.board.client.Task(w.board.ctx, id)
@@ -530,7 +572,7 @@ func (w *watcher) notifyHeldBinding(r *records.Record, held bool) error {
 func (w *watcher) resumeManagedBinding(r *records.Record) error {
 	if r.Str("status") == "pending" {
 		if r.Str("board_role") == "lead" {
-			return w.openLead(r, false)
+			return w.openQueuedLead(r)
 		}
 		return fmt.Errorf("worker is pending but has no claimed startup")
 	}

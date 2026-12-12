@@ -80,6 +80,9 @@ The section numbers refer to REQUIREMENTS.md. **Local** includes focused tests a
 - T03, T06–T08 and T34. Change the Board URL or scope, invalidate the configuration, then disable background work. Old bindings and cursors stay isolated, old listeners exit and disabled services stop. A failed listing retries before event delivery. An oversized event must release the tail process.
 - T11 and T25. Deliver a reply from another actor with the same profile name and two distinct decision requests during a turn. The reply wakes the Lead and both decisions reach the next prompt once.
 - T15–T17. Advance the source branch after archive and interrupt review startup. Retry at the recorded commit on a separate checkout. During the live run, match the local Lead claim to Board before completion and confirm release after closure.
+- T08 and T19–T24. Queue a Lead at capacity, promote its thread and claim it elsewhere before the watcher receives the update. Free capacity and replay a reply. No local Lead starts while another actor holds the task.
+- T19–T24. Expire the lease during restore and fail the replacement tab close twice. The slot stays occupied until Rex confirms closure. Retries target only the replacement tab and retain local edits.
+- T32. Return a locally deleted task to ready. Its event advances the channel cursor without a claim or checkout, and the next event can run.
 - T19–T24 and T32. Delay dispatch, fail a claim, interrupt renewal and request cleanup. A failed claim triggers a fresh task read. Expiry closes only the owned tab, cleanup cannot bypass ownership checks and an old timer cannot close a renewed claim.
 - T22, T24 and T31. Switch branches, close the tab manually, send status from a different pane and leave an editor in the foreground. Preserve the checkout, refuse the wrong branch, ignore unrelated status and leave the editor open.
 

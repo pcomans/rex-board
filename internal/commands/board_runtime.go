@@ -121,6 +121,9 @@ func (b *boardRuntime) Start(a *App) <-chan boardInput {
 	}
 	b.started = true
 	for _, r := range a.workspaces() {
+		if b.routed(r) && rollbackPending(r) {
+			b.retryTask(r.Str("board_channel"), r.Str("board_thread"))
+		}
 		if b.routed(r) && hasLocalClaim(r) {
 			b.startLeaseLocked(a, r)
 		}
@@ -295,6 +298,22 @@ func (w *watcher) handleBoard(in boardInput) {
 	}
 	if in.retryID != "" {
 		delete(rt.retries, in.retryID)
+		r := w.bindingByThread(in.retryID)
+		if r != nil && rollbackPending(r) {
+			if err := w.retryRollback(r); err != nil {
+				w.logf("Board rollback: %v", err)
+				rt.retryTask(in.channel, in.retryID)
+				return
+			}
+			w.processNextBoardTasks()
+			return
+		}
+		if r != nil && r.Str("board_role") == "lead" && r.Str("status") == "pending" {
+			if err := w.openQueuedLead(r); err != nil {
+				w.logf("Board retry %s: %v", in.retryID, err)
+			}
+			return
+		}
 		task, err := rt.client.Task(rt.ctx, in.retryID)
 		if err == nil && task.Message.Channel == in.channel {
 			err = w.processBoardTask(task)
@@ -427,10 +446,14 @@ func (w *watcher) processBoardTask(t board.TaskView) error {
 	if t.Message.Deleted || board.Mark(t.Task.State) == "" {
 		return nil
 	}
+	r := w.bindingByThread(t.ID())
+	if r != nil && rollbackPending(r) {
+		return fmt.Errorf("waiting for unpublished tab closure")
+	}
 	role := w.board.config.Role(t)
 	// Labels route new work. Lifecycle events still belong to the original
 	// tab, even if the owner has since edited or removed the role label.
-	if r := w.bindingByThread(t.ID()); r != nil && r.Str("board_role") != "" && r.Str("board_role") != role {
+	if r != nil && r.Str("board_role") != "" && r.Str("board_role") != role {
 		if t.Task.State == "ready" || t.Task.State == "claimed" {
 			// Don't start a different role or re-open the old one.
 			if !hasLocalClaim(r) || t.Task.HeldBy(leaseOwner(r)) {

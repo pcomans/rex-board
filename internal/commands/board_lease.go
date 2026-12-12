@@ -257,10 +257,43 @@ func (a *App) publishManagedTab(before *records.Record, sid, wid string, resume 
 	if err == nil {
 		err = errors.New("Board binding or claim changed during launch")
 	}
-	if !a.rex.CloseWindow(sid, wid) {
-		return fmt.Errorf("%w; could not close unpublished tab %s in %s", err, wid, sid)
+	if closeErr := a.rollbackBoardTab(before, sid, wid); closeErr != nil {
+		return errors.Join(err, closeErr)
 	}
 	return err
+}
+
+// The launch lost its claim before publication. Keep the exact rejected
+// tab separate from the binding, which may already describe a newer claim.
+func (a *App) rollbackBoardTab(r *records.Record, sid, wid string) error {
+	if a.rex.CloseWindow(sid, wid) {
+		return nil
+	}
+	err := records.Update(r.File, func(cur *records.Record) {
+		cur.SetString("board_rollback_session", sid)
+		cur.SetString("board_rollback_window", wid)
+	})
+	if a.board != nil {
+		a.board.retryTask(r.Str("board_channel"), r.Str("board_thread"))
+	}
+	return errors.Join(fmt.Errorf("could not close unpublished tab %s in %s", wid, sid), err)
+}
+
+func rollbackPending(r *records.Record) bool {
+	return r.Str("board_rollback_window") != ""
+}
+
+func (w *watcher) retryRollback(r *records.Record) error {
+	sid, wid := r.Str("board_rollback_session"), r.Str("board_rollback_window")
+	if !w.rex.CloseWindow(sid, wid) && w.readTabs().state(sid, wid) != "gone" {
+		return fmt.Errorf("cannot confirm closure of unpublished tab %s in %s", wid, sid)
+	}
+	return records.Update(r.File, func(cur *records.Record) {
+		if cur.Str("board_rollback_session") == sid && cur.Str("board_rollback_window") == wid {
+			cur.SetNull("board_rollback_session")
+			cur.SetNull("board_rollback_window")
+		}
+	})
 }
 
 func (b *boardRuntime) superviseLease(ctx context.Context, a *App, r *records.Record, process *leaseProcess) {

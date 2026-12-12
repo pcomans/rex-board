@@ -357,7 +357,11 @@ func (a *App) createBranchWorkspace(repo, branch, base, agentChoice, pr, prompt 
 	}
 	if st.Failed() {
 		code := st.Report()
-		if opened && !a.closeWorkspace(sid, wid) {
+		if opened && pendingBoard != nil {
+			if err := a.rollbackBoardTab(pendingBoard, sid, wid); err != nil {
+				return failure(err)
+			}
+		} else if opened && !a.closeWorkspace(sid, wid) {
 			return refuse("cannot close unfinished tab, checkout retained")
 		}
 		if pendingBoard == nil {

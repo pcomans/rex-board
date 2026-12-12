@@ -314,7 +314,15 @@ func TestLegacyBindingCannotBeSilentlyReassigned(t *testing.T) {
 }
 
 func TestWorkerLeaseExpiresDuringRestore(t *testing.T) {
+	t.Run("immediate", func(t *testing.T) { testExpiredRestore(t, false) })
+	t.Run("retry", func(t *testing.T) { testExpiredRestore(t, true) })
+}
+
+func testExpiredRestore(t *testing.T, failClose bool) {
 	s := &standIn{answers: map[string]string{"window close -s s-open w-open": ""}}
+	if failClose {
+		s.answers = nil
+	}
 	w, r := testBoardWatcher(t, s, 1)
 	defer w.board.Stop()
 	r.SetString("agent", "fx")
@@ -345,10 +353,30 @@ func TestWorkerLeaseExpiresDuringRestore(t *testing.T) {
 		t.Fatal("published an expired worker")
 	}
 	current, ok := records.Read(r.File)
+	if failClose {
+		if !ok || !rollbackPending(current) || w.turnSlotsUsed() != 1 || !w.board.retries[r.Str("board_thread")] {
+			t.Fatal("lost unclosed replacement or its reservation")
+		}
+		retry := boardInput{channel: "work", retryID: r.Str("board_thread")}
+		w.handleBoard(retry)
+		if w.turnSlotsUsed() != 1 || !w.board.retries[retry.retryID] {
+			t.Fatal("unknown tab state released capacity")
+		}
+		s.answers = map[string]string{"window close -s s-open w-open": ""}
+		w.handleBoard(retry)
+		current, ok = records.Read(r.File)
+		if w.turnSlotsUsed() != 0 || w.board.retries[retry.retryID] {
+			t.Fatal("retry did not release slot")
+		}
+	}
 	if !ok || current.Str("status") != "closed" || holdsBoardSlot(current) || current.Str("board_need_prompt") == "true" || current.Str("window_id") == "w-open" {
 		t.Fatal("stale restore resurrected the claim")
 	}
-	if s.called("window close -s s-open w-open") != 1 || s.called("kill") != 0 || s.called("send") != 0 {
+	want := 1
+	if failClose {
+		want = 3
+	}
+	if s.called("window close -s s-open w-open") != want || s.called("kill") != 0 || s.called("send") != 0 {
 		t.Fatalf("wrong rollback: %v", s.calls)
 	}
 	if data, err := os.ReadFile(dir + "/edits"); err != nil || string(data) != "keep" {
@@ -483,5 +511,67 @@ func TestPriorEpochCannotCloseReplacement(t *testing.T) {
 	}
 	if s.called("window close") != 0 || status(t, r) != "active" {
 		t.Fatal("old epoch closed replacement tab")
+	}
+}
+
+func TestQueuedLeadRechecksPromotion(t *testing.T) {
+	s := &standIn{answers: map[string]string{"ls --json": `{"sessions":[]}`}}
+	w, r := testBoardWatcher(t, s, 1)
+	defer w.board.Stop()
+	w.board.config.Routes[0].Role = "lead"
+	if err := w.ensureLead("work", "parent", ""); err != nil {
+		t.Fatal(err)
+	}
+	var task board.TaskView
+	if err := json.Unmarshal([]byte(`{"id":"parent","channel":"work","labels":{"role":"lead"},"task":{"state":"claimed","epoch":2,"claim":{"actor":"another","until":"2099-01-01T00:00:00Z"}}}`), &task); err != nil {
+		t.Fatal(err)
+	}
+	if err := records.Update(r.File, func(cur *records.Record) { clearLease(cur) }); err != nil {
+		t.Fatal(err)
+	}
+	run := w.board.client.Run
+	reads := 0
+	w.board.client.Run = func(ctx context.Context, args ...string) ([]byte, error) {
+		if strings.Join(args, " ") == "read parent --json" {
+			reads++
+			return json.Marshal(task)
+		}
+		return run(ctx, args...)
+	}
+	// Capacity returns before the promotion reaches the tail.
+	w.processNextBoardTasks()
+	if reads != 1 || s.called("new") != 0 {
+		t.Fatal("launched without checking the current owner")
+	}
+	if err := w.processBoardTask(task); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.notifyBoardConversation("parent"); err != nil {
+		t.Fatal(err)
+	}
+	w.processNextBoardTasks()
+	if s.called("new") != 0 || w.turnSlotsUsed() != 0 {
+		t.Fatal("foreign claim received a Lead turn")
+	}
+}
+
+func TestDeletedWorkerReadyDoesNotBlockChannel(t *testing.T) {
+	w, r := testBoardWatcher(t, &standIn{}, 1)
+	defer w.board.Stop()
+	if err := w.markDeleted(r); err != nil {
+		t.Fatal(err)
+	}
+	run := w.board.client.Run
+	w.board.client.Run = func(ctx context.Context, args ...string) ([]byte, error) {
+		if strings.Join(args, " ") == "read msg_running --json" {
+			return []byte(`{"id":"msg_running","channel":"work","labels":{"role":"worker"},"task":{"state":"ready","epoch":1,"claim":null}}`), nil
+		}
+		return run(ctx, args...)
+	}
+	event := board.Event{Type: "task.ready", Cursor: "after-delete"}
+	event.Payload.ID = r.Str("board_thread")
+	w.handleBoard(boardInput{channel: "work", event: event})
+	if w.board.SnapshotCursor(w.App, "work") != event.Cursor || w.board.eventBlocked("work", "next") || w.turnSlotsUsed() != 0 || status(t, r) != "deleted" {
+		t.Fatal("deleted worker blocked dispatch or was recreated")
 	}
 }

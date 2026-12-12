@@ -112,7 +112,7 @@ func (w *watcher) processNextBoardTasks() {
 		// openLead checks capacity for a new turn. Keep scanning even at
 		// capacity, since a later notice can use its owner's existing slot.
 		if r.Str("status") == "pending" && r.Str("board_role") == "lead" {
-			if err := w.openLead(r, false); err != nil {
+			if err := w.openQueuedLead(r); err != nil {
 				w.logf("%s: %v", r.Str("name"), err)
 			}
 		}
