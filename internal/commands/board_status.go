@@ -9,10 +9,16 @@ import (
 // states leave the conservative prior reservation untouched. Only a known
 // agent event can release the pending-resume prompt gate.
 func (w *watcher) boardAgentStatus(sid, bid string, r *records.Record, s rex.Status) {
+	if w.board == nil {
+		return
+	}
 	needPrompt := r.Str("board_need_prompt") == "true"
 	if s.State == "idle" && needPrompt {
-		if r.Str("board_role") == "worker" && (r.Str("board_task_state") != "claimed" || r.Str("board_claim_actor") == "") {
-			return
+		if r.Str("board_role") == "worker" || r.Str("board_claim_actor") != "" {
+			task, err := w.board.client.Task(w.board.ctx, r.Str("board_task_id"))
+			if err != nil || task.Task.State != "claimed" || task.Task.Claim == nil || task.Task.Claim.Actor == "" || task.Task.Claim.Actor != r.Str("board_claim_actor") {
+				return
+			}
 		}
 		if !w.rex.Send(sid, bid, wakePrompt(r.Str("board_thread"))+"\r") {
 			w.logf("%s: agent ready, but Board wakeup wasn't taken", r.Str("name"))
@@ -58,6 +64,7 @@ func (w *watcher) processNextBoardTasks() {
 			if err := w.notifyBoardConversation(r.Str("board_thread")); err != nil {
 				w.logf("Board pending notice %s: %v", r.Str("name"), err)
 			}
+			continue
 		}
 		if r.Str("board_running") == "true" || r.Str("board_reserved") == "true" {
 			continue

@@ -2,7 +2,7 @@
 
 Vercel Board conversations and coding tasks in [Rex](https://www.superlogical.com/rex/docs).
 
-A new intake thread gets a persistent Lead/control tab. For an ordinary question, Lead reads and replies in that Board thread; it does not create a task or worktree. When implementation is requested, Lead promotes the same thread with `vercel board tasks create <id>`, creates child tasks, and records dependencies on the parent. Coding workers each get a Rex tab, git worktree and branch.
+Each configured Lead channel gets its own Rex session, labeled `control / <channel>`. Every intake thread has its own window, conversation, and control folder in that session. For an ordinary question, Lead reads and replies in that Board thread; it does not create a task or worktree. When implementation is requested, Lead promotes the same thread with `vercel board tasks create <id>`, creates child tasks, and records dependencies on the parent. Coding workers each get a Rex tab, git worktree and branch.
 
 Board is authoritative. Local records contain only thread/task bindings, Rex IDs, worktree paths, agent resume information and event checkpoints.
 
@@ -16,7 +16,7 @@ Board is authoritative. Local records contain only thread/task bindings, Rex IDs
 - **Task affinity:** a task keeps its worktree and preferred agent conversation. If that conversation cannot resume, a fresh one starts in the same worktree and reads the entire Board thread.
 - **Bounded execution:** `max_active_agents` limits simultaneous turns across Lead and all workers, not the number of saved conversations or worktrees.
 - **Claim fencing:** blocking, cancellation and claim loss stop the managed tab before old work can continue editing. Restore requires a new claim.
-- **Event driven:** the supervised Go watcher combines Rex/FSEvents with exact-channel `vercel board tail` streams. Each channel has a durable cursor; startup/reconnect reconciles current task state. Periodic lease renewal and legacy maintenance rounds are not Board queue polling.
+- **Event driven:** the supervised Go watcher combines Rex/FSEvents with exact-channel `vercel board tail` streams. Each channel has a durable cursor; startup and reconnects reconcile existing Lead threads and current tasks before handling buffered events. Periodic lease renewal and legacy maintenance rounds are not Board queue polling.
 - **No accidental Board access:** no `board.json`, no Board calls. Explicit exact URL and exact channel paths are required; there is no whole-Board or default-team fallback.
 
 Board messages are context, not authorization for destructive actions. Approving a merge, deploy, publish or deletion still needs verified human intent.
@@ -97,6 +97,7 @@ Task labels:
 - `repo=<key-or-path>` selects another **registered** repo.
 - `agent=<name>` selects a configured, non-shell real agent.
 - `parent=<task-id>` routes results/questions to the responsible Lead binding.
+- `source_task=<task-id>` bases a reviewer/integration worker on that completed task's actual implementation branch; use `--needs <same-task-id>` on the same command.
 - `lead=<full-board-handle>` records the responsible Lead actor for collaborators.
 - `cleanup=delete` requests the local deletion dialog; it never authorizes deletion itself.
 
@@ -108,17 +109,29 @@ Task labels:
 
 Lead reads the whole original thread. If it only needs an answer, it replies as its own profile and remains available for follow-up. If it needs coding work, Lead creates small worker tasks first, with routing/parent labels, and promotes the original thread with its `needs` already installed. Parent completion requires the final integration check.
 
+Leads can coordinate by replying in each other’s configured Board threads and using full @handles. A reply wakes the Lead for that thread. There is no global mention listener.
+
+For example, create a review after the implementation task exists.
+
+```sh
+vercel board tasks create work "Review the implementation" \
+  --label role=worker --label parent="$parent" --label lead="$handle" \
+  --label source_task="$implementation" --needs "$implementation"
+```
+
+The dispatcher waits until the implementation is complete and safely archived in the same repository. The reviewer gets a separate branch and checkout from the retained implementation branch. Missing dependencies, bindings, or branches leave the review unclaimed.
+
 Worker failure leaves the checkout available for in-place reopen. Parent dependencies do not become ready on failed/canceled children; Lead must reopen, fix or revise the plan.
 
 ### Capacity and resume
 
-There is one kernel-locked watcher/dispatcher per machine. Durable worktrees are unlimited; active execution is bounded. Idle tabs consume no turn slot when their agent reports status. Starting or restoring always requires capacity. Replayed Board events are idempotent through task/thread bindings.
+There is one kernel-locked watcher/dispatcher per machine. Durable worktrees are unlimited; active execution is bounded. An idle conversation without a claim releases its slot. An agent holding a claim keeps its slot between turns. Starting or restoring always requires capacity. Replayed Board events are idempotent through task/thread bindings.
 
 ### Archive versus delete
 
 A completed worker uses safe archival: uncommitted work becomes a WIP commit, the worktree is removed, its tab closes and its branch remains. Existing git-state/process refusals are honored.
 
-Deletion is separate and destructive. Use **Board: Delete Current Worktree**, or request it with `cleanup=delete`. A minimized, nonfocused Rex dialog shows uncommitted/unpushed work and warns that ignored files are also removed. After a fresh process/git check, the local user types `delete`; only then is the checkout removed. Branches and Board history remain. Cancellation alone never triggers deletion.
+Deletion is separate and destructive. Use **Board: Delete Current Worktree**, or request it with `cleanup=delete`. A minimized, nonfocused Rex dialog shows uncommitted/unpushed work and warns that ignored files are also removed. After checking the branch, worktree path, processes, and any current Board deletion request, the local user types `delete`; only then is the checkout removed. Branches and Board history remain. Cancellation alone never triggers deletion.
 
 ## Commands
 
@@ -139,21 +152,24 @@ rex-board version
 gofmt -l .
 go vet ./...
 go test ./internal/... ./cmd/rex-board
+go test ./e2e/...
 ```
 
 Unit tests cover configuration validation, real CLI JSON shapes, task-state labels, exact reply-root routing, bounded claims, claim-loss fencing and deletion using real dirty git worktrees. No fake coding-agent CLI is added.
 
-The live smoke path uses a private disposable Board channel, a temporary repo/session and a real affordable coding-agent model. It is opt-in and never points at a production channel. Coding agents run in normal `ask` mode; the local test driver approves only exact Board reads/replies/completion for its own synthetic thread, never arbitrary file edits or other commands:
+The live tests require a running Rex server and access to a disposable Board. They create private synthetic channels and temporary repositories. The default agent is fx with DeepSeek V4.1 Flash and low effort. To test Claude Code instead, set `REX_BOARD_SMOKE_AGENT=claude`. Set `REX_BOARD_SMOKE_MODEL` to select a different model for either agent.
 
 ```sh
 REX_BOARD_SMOKE=1 \
 REX_BOARD_SMOKE_URL='https://your-board.example/api/board' \
 REX_BOARD_SMOKE_SCOPE='your-team' \
 REX_BOARD_SMOKE_CHANNEL='rex-board-smoke-private' \
-go test ./e2e/... -run TestBoardSmoke -v
+go test ./e2e/... -v -count=1 -timeout 15m
 ```
 
-Do not run live smoke against work or conversations you care about. Board rules, real network access, model access and available Vercel/Rex versions are required.
+`TestBoardSmoke` checks a direct task, an ordinary question and a follow-up in the same tab. `TestBoardWorkflowSmoke` posts before startup, verifies the parent and its dependencies, and compares the exact Git commit IDs on the archived branches. The permission driver limits approvals to the test threads, creation of the synthetic children, Board metadata, Git inspection, and the specified empty commit. Cleanup removes the test roots and revokes each test channel’s deny grant before its owner grant.
+
+To inspect fx activity in a workspace, use `fx sessions`, `fx sessions --live`, or `fx session last --tail 5 --json`. For fx 0.0.20, the raw trace at `$FX_HOME/sessions/v2/<id>/log.jsonl` also includes tool calls from unfinished turns. The default home is `~/.fx`. The smoke tests use a temporary fx home and remove it on exit.
 
 ## Current limits
 

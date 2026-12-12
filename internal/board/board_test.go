@@ -150,6 +150,20 @@ func TestClientTaskCalls(t *testing.T) {
 	}
 }
 
+func TestThreadsReturnsRootsAndNewerCursor(t *testing.T) {
+	c := NewClient(Config{URL: "https://example.invalid/boards/b"})
+	c.Run = func(_ context.Context, args ...string) ([]byte, error) {
+		if strings.Join(args, " ") != "read talk --json --limit 50" {
+			t.Fatalf("unexpected read: %v", args)
+		}
+		return []byte(`{"threads":[{"message":{"id":"msg_existing","channel":"talk","text":"A question","deleted":false}}],"cursor":"mxjrxt82.after"}`), nil
+	}
+	roots, cursor, err := c.Threads(context.Background(), "talk")
+	if err != nil || len(roots) != 1 || roots[0].ID != "msg_existing" || cursor != "mxjrxt82.after" {
+		t.Fatalf("roots=%+v cursor=%q err=%v", roots, cursor, err)
+	}
+}
+
 func TestClientTasksPages(t *testing.T) {
 	c := NewClient(validConfig())
 	var calls int
@@ -170,5 +184,23 @@ func TestClientTasksPages(t *testing.T) {
 	tasks, err := c.Tasks(context.Background(), "work")
 	if err != nil || len(tasks) != 50 || calls != 2 {
 		t.Errorf("tasks=%d calls=%d err=%v", len(tasks), calls, err)
+	}
+}
+
+func TestOlderThreadsKeepFirstCursor(t *testing.T) {
+	c := NewClient(validConfig())
+	c.Run = func(_ context.Context, args ...string) ([]byte, error) {
+		switch strings.Join(args, " ") {
+		case "read talk --json --limit 50":
+			return []byte(`{"threads":[{"message":{"id":"new","channel":"talk"}}],"cursor":"initial","older":"before"}`), nil
+		case "read talk --json --limit 50 --before before":
+			return []byte(`{"threads":[{"message":{"id":"old","channel":"talk"}}],"cursor":"later","older":null}`), nil
+		}
+		t.Fatalf("unexpected arguments %v", args)
+		return nil, nil
+	}
+	roots, cursor, err := c.Threads(context.Background(), "talk")
+	if err != nil || len(roots) != 2 || roots[1].ID != "old" || cursor != "initial" {
+		t.Fatalf("roots=%v cursor=%s err=%v", roots, cursor, err)
 	}
 }

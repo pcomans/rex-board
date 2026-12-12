@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
-	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -28,6 +30,73 @@ func (b smokeBoard) run(ctx context.Context, args ...string) ([]byte, error) {
 		return out, fmt.Errorf("vercel %s: %w: %s", strings.Join(args, " "), err, stderr.String())
 	}
 	return out, nil
+}
+
+func (b smokeBoard) cleanupTestChannels(t *testing.T, ctx context.Context, channels []string) {
+	t.Helper()
+	if len(channels) == 0 {
+		return
+	}
+	identity, err := b.run(ctx, "whoami", "--as", "rex-board-smoke")
+	var me struct{ Actor string }
+	if err != nil || json.Unmarshal(identity, &me) != nil || me.Actor == "" {
+		t.Errorf("cannot verify smoke identity: %v", err)
+		return
+	}
+	out, err := b.run(ctx, "grants", "list")
+	if err != nil {
+		t.Errorf("list test grants: %v", err)
+		return
+	}
+	var response struct {
+		Grants []struct {
+			ID, By string
+			Can    map[string]any `json:"can"`
+		} `json:"grants"`
+	}
+	if json.Unmarshal(out, &response) != nil {
+		t.Errorf("parse test grants: %s", out)
+		return
+	}
+	paths := map[string]bool{}
+	for _, channel := range channels {
+		if !strings.HasPrefix(channel, "rex-board-") {
+			t.Fatalf("refusing cleanup of unrelated channel %q", channel)
+		}
+		paths[channel+"/"] = true
+	}
+	type grant struct {
+		id   string
+		deny bool
+	}
+	byPath := map[string][]grant{}
+	for _, g := range response.Grants {
+		if len(g.Can) != 1 || g.By != me.Actor {
+			continue
+		}
+		for path, permissions := range g.Can {
+			if !paths[path] {
+				continue
+			}
+			deny, ok := permissions.([]any)
+			byPath[path] = append(byPath[path], grant{id: g.ID, deny: ok && len(deny) == 0})
+		}
+	}
+	for _, channel := range channels {
+		grantIDs := byPath[channel+"/"]
+		if len(grantIDs) != 2 || grantIDs[0].deny == grantIDs[1].deny {
+			t.Errorf("expected two private test grants for %s, got %d", channel, len(grantIDs))
+			continue
+		}
+		// Revoke the deny grant while the owner's grant still exists.
+		sort.Slice(grantIDs, func(i, j int) bool { return grantIDs[i].deny && !grantIDs[j].deny })
+		for _, g := range grantIDs {
+			if _, err := b.run(ctx, "grants", "revoke", g.id, "--as", "rex-board-smoke", "--lock-me-out"); err != nil {
+				t.Errorf("revoke test grant %s: %v", g.id, err)
+				break
+			}
+		}
+	}
 }
 
 func gitSmoke(ctx context.Context, repo string, args ...string) error {
@@ -59,19 +128,18 @@ func TestBoardSmoke(t *testing.T) {
 		t.Fatalf("real rex-board binary required: %s", binary)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	interrupt, stopInterrupt := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopInterrupt()
+	ctx, cancel := context.WithTimeout(interrupt, 4*time.Minute)
 	defer cancel()
-	root, err := os.MkdirTemp("", "rex-board-live-smoke-")
+	root, err := os.MkdirTemp("/private/tmp", "rex-board-live-smoke-")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer os.RemoveAll(root)
 	logFile, _ := os.Create(filepath.Join(root, "watcher.log"))
 	defer logFile.Close()
-	var logMu sync.Mutex
 	logLines := func() string {
-		logMu.Lock()
-		defer logMu.Unlock()
 		data, _ := os.ReadFile(logFile.Name())
 		reconcile, _ := os.ReadFile(filepath.Join(root, "workspaces", ".rex-board", "reconcile.log"))
 		return string(data) + "\n" + string(reconcile)
@@ -81,13 +149,21 @@ func TestBoardSmoke(t *testing.T) {
 		t.Fatalf(format+"\nwatcher log:\n%s", append(args, logLines())...)
 	}
 
+	var privateChannels []string
+	defer func() {
+		cleanupCtx, stop := context.WithTimeout(context.Background(), 90*time.Second)
+		defer stop()
+		b.cleanupTestChannels(t, cleanupCtx, privateChannels)
+	}()
 	leadChannel := b.channel + "-intake"
 	if _, err := b.run(ctx, "channels", "create", b.channel, "--private", "--as", "rex-board-smoke"); err != nil {
 		t.Fatal(err)
 	}
+	privateChannels = append(privateChannels, b.channel)
 	if _, err := b.run(ctx, "channels", "create", leadChannel, "--private", "--as", "rex-board-smoke"); err != nil {
 		t.Fatal(err)
 	}
+	privateChannels = append(privateChannels, leadChannel)
 	// Read the new channel before posting anything, following its conventions.
 	if _, err := b.run(ctx, "read", b.channel, "--limit", "30"); err != nil {
 		t.Fatal(err)
@@ -120,26 +196,7 @@ func TestBoardSmoke(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	model := os.Getenv("REX_BOARD_SMOKE_MODEL")
-	if model == "" {
-		model = "moonshotai/kimi-k3-fast"
-	}
-	agents := fmt.Sprintf("fx | fx --model %s --effort low --ask | fx --model %s --effort low --ask session resume {id} | fx --model %s --effort low --ask session resume last |\n", model, model, model)
 	agentsPath := filepath.Join(root, "agents.conf")
-	if err := os.WriteFile(agentsPath, []byte(agents), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	configPath := filepath.Join(root, "board.json")
-	config := map[string]any{
-		"url": b.url, "scope": b.scope, "max_active_agents": 1, "default_agent": "fx", "default_repo": repo,
-		"lease_seconds": 300, "renew_seconds": 100,
-		"channels": []map[string]string{{"channel": b.channel, "role": "worker", "repo": repo}, {"channel": leadChannel, "role": "lead"}},
-	}
-	data, _ := json.MarshalIndent(config, "", "  ")
-	if err := os.WriteFile(configPath, data, 0o644); err != nil {
-		t.Fatal(err)
-	}
-
 	created, err := b.run(ctx, "tasks", "create", b.channel,
 		"Synthetic smoke task: reply in this Board thread with exactly 'smoke ok', make no file changes, then complete the task with the result. Do not use any other channel.",
 		"--label", "role=worker", "--label", "repo="+repo, "--as", "rex-board-smoke")
@@ -158,10 +215,24 @@ func TestBoardSmoke(t *testing.T) {
 	defer func() {
 		cleanupCtx, stop := context.WithTimeout(context.Background(), 20*time.Second)
 		defer stop()
-		_, _ = b.run(cleanupCtx, "delete", taskID, "--as", "rex-board-smoke")
+		if _, err := b.run(cleanupCtx, "delete", taskID, "--as", "rex-board-smoke"); err != nil {
+			t.Error(err)
+		}
 	}()
 
-	watch := exec.CommandContext(ctx, binary, "watch")
+	agentName := smokeAgent(t, root, taskID, "")
+	configPath := filepath.Join(root, "board.json")
+	config := map[string]any{
+		"url": b.url, "scope": b.scope, "max_active_agents": 1, "default_agent": agentName, "default_repo": repo,
+		"lease_seconds": 300, "renew_seconds": 100,
+		"channels": []map[string]string{{"channel": b.channel, "role": "worker", "repo": repo}, {"channel": leadChannel, "role": "lead"}},
+	}
+	data, _ := json.MarshalIndent(config, "", "  ")
+	if err := os.WriteFile(configPath, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	watch := exec.Command(binary, "watch")
 	watch.Env = append(os.Environ(),
 		"REX_BOARD_CONFIG="+configPath,
 		"REX_BOARD_AGENTS_FILE="+agentsPath,
@@ -175,27 +246,23 @@ func TestBoardSmoke(t *testing.T) {
 	if err := watch.Start(); err != nil {
 		t.Fatal(err)
 	}
+	var conversationID string
 	defer func() {
-		if watch.Process != nil {
-			_ = watch.Process.Kill()
-			_, _ = watch.Process.Wait()
+		if conversationID == "" {
+			return
 		}
-		records, _ := filepath.Glob(filepath.Join(root, "workspaces", ".rex-board", "*.json"))
-		for _, file := range records {
-			data, _ := os.ReadFile(file)
-			var record struct {
-				SessionID string `json:"session_id"`
-			}
-			if json.Unmarshal(data, &record) == nil && record.SessionID != "" {
-				_ = exec.Command("rex", "kill", record.SessionID).Run()
-			}
+		cleanupCtx, stop := context.WithTimeout(context.Background(), 20*time.Second)
+		defer stop()
+		if _, err := b.run(cleanupCtx, "delete", conversationID, "--as", "rex-board-smoke"); err != nil {
+			t.Error(err)
 		}
 	}()
+	defer stopSmokeWatcher(t, watch, root)
 
 	completed := false
 	claimedIconSeen := false
 	for !completed {
-		approveSyntheticBoardCommands(ctx, root, taskID)
+		approveMatchingBoardPrompts(ctx, root, taskID, "")
 		if ctx.Err() != nil {
 			fail("task did not complete: %v", ctx.Err())
 		}
@@ -218,20 +285,12 @@ func TestBoardSmoke(t *testing.T) {
 		}
 		state := thread.Message.Task.State
 		if state == "claimed" && !claimedIconSeen {
-			bindings, _ := filepath.Glob(filepath.Join(root, "workspaces", ".rex-board", "*--*.json"))
-			for _, binding := range bindings {
-				data, _ := os.ReadFile(binding)
-				var record struct {
-					Name      string `json:"name"`
-					SessionID string `json:"session_id"`
-				}
-				if json.Unmarshal(data, &record) != nil || record.SessionID == "" {
+			for _, r := range smokeBindings(root) {
+				if r.TaskID != taskID || r.SessionID == "" {
 					continue
 				}
-				out, err := exec.CommandContext(ctx, "rex", "window", "ls", "-s", record.SessionID, "--json").Output()
-				if err == nil && strings.Contains(string(out), "▶ "+record.Name) {
-					claimedIconSeen = true
-				}
+				out, err := exec.CommandContext(ctx, "rex", "window", "ls", "-s", r.SessionID, "--json").Output()
+				claimedIconSeen = err == nil && strings.Contains(string(out), "▶ "+r.Name)
 			}
 		}
 		if state == "failed" || state == "canceled" {
@@ -247,19 +306,9 @@ func TestBoardSmoke(t *testing.T) {
 		}
 	}
 
-	pattern := filepath.Join(root, "workspaces", ".rex-board", "*--*.json")
-	matches, _ := filepath.Glob(pattern)
-	if len(matches) != 1 {
-		fail("expected one task binding; have %v", matches)
-	}
-	data, _ = os.ReadFile(matches[0])
-	var record map[string]any
-	if json.Unmarshal(data, &record) != nil || record["status"] != "archived" {
-		fail("worker wasn't safely archived: %s", data)
-	}
-	branch, _ := record["branch"].(string)
-	if branch == "" || gitSmoke(ctx, repo, "rev-parse", "--verify", branch) != nil {
-		fail("task branch wasn't retained: %v", record)
+	task := waitForBinding(ctx, root, taskID, "archived")
+	if len(smokeBindings(root)) != 1 || task.Branch == "" || gitSmoke(ctx, repo, "rev-parse", "--verify", task.Branch) != nil {
+		fail("missing archive or retained branch: %+v", task)
 	}
 	if !claimedIconSeen {
 		fail("live Rex tab never rendered the claimed Board icon")
@@ -281,57 +330,46 @@ func TestBoardSmoke(t *testing.T) {
 	if json.Unmarshal(posted, &post) != nil || post.Message.ID == "" {
 		fail("can't parse ordinary thread: %s", posted)
 	}
-	conversationID := post.Message.ID
-	defer func() {
-		cleanupCtx, stop := context.WithTimeout(context.Background(), 20*time.Second)
-		defer stop()
-		_, _ = b.run(cleanupCtx, "delete", conversationID, "--as", "rex-board-smoke")
-	}()
-	answered := false
-	for !answered {
-		approveSyntheticBoardCommands(ctx, root, conversationID)
-		if ctx.Err() != nil {
-			fail("ordinary Lead did not answer: %v", ctx.Err())
+	conversationID = post.Message.ID
+	var lead smokeBinding
+	for _, answer := range []string{"intake ok", "follow-up ok"} {
+		if lead.Thread != "" {
+			if _, err := b.run(ctx, "reply", conversationID, "Please reply with exactly 'follow-up ok'. This is still an ordinary question.", "--as", "rex-board-smoke"); err != nil {
+				fail("follow-up: %v", err)
+			}
 		}
-		out, err := b.run(ctx, "read", conversationID)
-		if err != nil {
-			fail("read ordinary thread: %v", err)
+		for {
+			approveMatchingBoardPrompts(ctx, root, conversationID, "")
+			out, err := b.run(ctx, "read", conversationID)
+			var thread struct {
+				Message struct{ Task any }
+				Replies []struct{ Text string }
+			}
+			if err != nil || json.Unmarshal(out, &thread) != nil || thread.Message.Task != nil {
+				fail("read ordinary thread: %v %s", err, out)
+			}
+			answered := false
+			for _, reply := range thread.Replies {
+				if strings.TrimSpace(reply.Text) == answer {
+					answered = true
+				}
+			}
+			if answered {
+				break
+			}
+			time.Sleep(time.Second)
 		}
-		var thread struct {
-			Replies []struct {
-				Text string `json:"text"`
-			} `json:"replies"`
+		current := waitForBinding(ctx, root, conversationID, "active")
+		if current.Role != "lead" || current.TaskID != "" || current.Branch != "" || len(smokeBindings(root)) != 2 {
+			fail("unexpected ordinary binding: %+v", current)
 		}
-		if json.Unmarshal(out, &thread) != nil {
-			fail("ordinary thread shape: %s", out)
+		out, err := exec.CommandContext(ctx, "rex", "window", "ls", "-s", current.SessionID, "--json").Output()
+		if err != nil || !strings.Contains(string(out), "● "+current.Name) || !strings.Contains(string(out), "control / "+leadChannel) {
+			fail("missing Lead tab: %v %s", err, out)
 		}
-		for _, reply := range thread.Replies {
-			answered = answered || strings.Contains(reply.Text, "intake ok")
+		if lead.Thread != "" && (lead.WindowID != current.WindowID || lead.SessionID != current.SessionID || lead.Path != current.Path) {
+			fail("ordinary Lead changed on follow-up")
 		}
-		if !answered {
-			time.Sleep(2 * time.Second)
-		}
-	}
-	bindings, _ := filepath.Glob(filepath.Join(root, "workspaces", ".rex-board", "*--*.json"))
-	foundLead := false
-	for _, binding := range bindings {
-		data, _ := os.ReadFile(binding)
-		var record struct {
-			Name        string `json:"name"`
-			Thread      string `json:"board_thread"`
-			TaskID      string `json:"board_task_id"`
-			Role        string `json:"board_role"`
-			Status      string `json:"status"`
-			SessionID   string `json:"session_id"`
-			WorktreeDir string `json:"path"`
-		}
-		if json.Unmarshal(data, &record) != nil || record.Thread != conversationID {
-			continue
-		}
-		out, err := exec.CommandContext(ctx, "rex", "window", "ls", "-s", record.SessionID, "--json").Output()
-		foundLead = err == nil && record.Role == "lead" && record.TaskID == "" && record.Status == "active" && strings.Contains(string(out), "● "+record.Name)
-	}
-	if !foundLead {
-		fail("ordinary thread has no persistent live Lead tab")
+		lead = current
 	}
 }

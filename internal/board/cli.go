@@ -73,6 +73,45 @@ func (c *Client) Cursor(ctx context.Context, channel string) (string, error) {
 	return answer.Cursor, nil
 }
 
+// Threads follows the channel's older pages, keeping the first page's
+// event cursor. Tailing that cursor won't replay the roots we just read.
+func (c *Client) Threads(ctx context.Context, channel string) ([]Message, string, error) {
+	var roots []Message
+	var cursor, before string
+	seen := map[string]bool{}
+	for {
+		args := []string{"read", channel, "--json", "--limit", "50"}
+		if before != "" {
+			args = append(args, "--before", before)
+		}
+		out, err := c.output(ctx, args...)
+		if err != nil {
+			return nil, "", err
+		}
+		var page struct {
+			Threads []struct {
+				Message Message `json:"message"`
+			} `json:"threads"`
+			Cursor string `json:"cursor"`
+			Older  string `json:"older"`
+		}
+		if json.Unmarshal(out, &page) != nil || page.Threads == nil || (cursor == "" && page.Cursor == "") || seen[page.Older] {
+			return nil, "", fmt.Errorf("parse Board channel threads")
+		}
+		if cursor == "" {
+			cursor = page.Cursor
+		}
+		for _, thread := range page.Threads {
+			roots = append(roots, thread.Message)
+		}
+		if page.Older == "" {
+			return roots, cursor, nil
+		}
+		before = page.Older
+		seen[before] = true
+	}
+}
+
 // Tasks lists one configured channel, following Board's cursor pagination.
 func (c *Client) Tasks(ctx context.Context, channel string) ([]TaskView, error) {
 	var all []TaskView
@@ -114,7 +153,7 @@ func (c *Client) Task(ctx context.Context, id string) (TaskView, error) {
 		return TaskView{}, err
 	}
 	var t TaskView
-	if err := json.Unmarshal(out, &t); err != nil || t.ID() == "" || t.Task.State == "" {
+	if err := json.Unmarshal(out, &t); err != nil || t.ID() != id || t.Task.State == "" {
 		return TaskView{}, fmt.Errorf("parse Board task %s", id)
 	}
 	return t, nil
@@ -149,7 +188,7 @@ func (c *Client) taskWrite(ctx context.Context, action, id, profile, lease strin
 		Task  TaskView `json:"task"`
 		Claim *Claim   `json:"claim"`
 	}
-	if err := json.Unmarshal(out, &answer); err != nil || answer.Task.ID() == "" {
+	if err := json.Unmarshal(out, &answer); err != nil || answer.Task.ID() != id {
 		return TaskView{}, fmt.Errorf("parse Board task %s result", action)
 	}
 	// The nested task owns the actor. The sparse top-level claim only carries

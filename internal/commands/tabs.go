@@ -37,6 +37,10 @@ func (a *App) setRepoSession(repo, sid string) error {
 // session for the repo. ok is false if Rex didn't open it, or didn't say
 // what it opened.
 func (a *App) openWorkspace(repo, name, dir string, command []string) (sid, wid string, ok bool) {
+	return a.openLabeledWorkspace(repo, a.repoLabel(repo), name, dir, command)
+}
+
+func (a *App) openLabeledWorkspace(repo, label, name, dir string, command []string) (sid, wid string, ok bool) {
 	// Keep the tab when the agent exits (Ctrl-C, /exit, a crash): drop into a
 	// shell in the workspace instead, so only the user closes the tab.
 	cmd := append([]string{"sh", "-c", `"$@"; exec "${SHELL:-/bin/zsh}" -l`, "rex-board-agent"}, command...)
@@ -44,11 +48,11 @@ func (a *App) openWorkspace(repo, name, dir string, command []string) (sid, wid 
 		wid, ok = a.rex.NewWindow(sid, tabMark+" "+name, dir, cmd)
 		return sid, wid, ok
 	}
-	if sid, wid, ok = a.rex.NewSession(a.repoLabel(repo), tabMark+" "+name, dir, cmd); !ok {
+	if sid, wid, ok = a.rex.NewSession(label, tabMark+" "+name, dir, cmd); !ok {
 		return "", "", false
 	}
 	if err := a.setRepoSession(repo, sid); err != nil {
-		warnf("rex-board: can't note %s's session, so its next workspace gets another: %v", a.repoLabel(repo), err)
+		warnf("rex-board: can't note %s's session, so its next workspace gets another: %v", label, err)
 	}
 	return sid, wid, true
 }

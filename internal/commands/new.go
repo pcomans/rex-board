@@ -170,6 +170,10 @@ func (a *App) pickAgent(name string) (string, Status) {
 // already on the branch is shown, or restored if archived. The workspace is
 // named after the branch. A prompt is the new agent's first message.
 func (a *App) openBranchWorkspace(repo, branch, base, agentChoice, pr, prompt string) Status {
+	return a.createBranchWorkspace(repo, branch, base, agentChoice, pr, prompt, nil)
+}
+
+func (a *App) createBranchWorkspace(repo, branch, base, agentChoice, pr, prompt string, pendingBoard *records.Record) Status {
 	for _, r := range a.workspaces() {
 		if r.Str("status") == "pending" || r.Str("repo") != repo || r.Str("branch") != branch {
 			continue
@@ -194,16 +198,17 @@ func (a *App) openBranchWorkspace(repo, branch, base, agentChoice, pr, prompt st
 	name := repos.Slugify(strings.ReplaceAll(branch, "/", "-"))
 	dir := a.ws + "/" + a.repoKey(repo) + "/" + name
 	sf := a.stateFile(repo, name)
-	var pendingBoard *records.Record
+	sourceRef := ""
 	if exists(dir) {
 		return refuse("%s already exists", dir)
 	}
-	if exists(sf) {
-		previous, readable := records.Read(sf)
-		if !readable || previous.Str("status") != "pending" || previous.Str("board_task_id") == "" {
-			return refuse("a workspace named '%s' already exists for %s", name, filepath.Base(repo))
+	if pendingBoard != nil {
+		sf = pendingBoard.File
+		if source := pendingBoard.Str("board_source_branch"); source != "" {
+			sourceRef = "refs/heads/" + source
 		}
-		pendingBoard = previous
+	} else if exists(sf) {
+		return refuse("a workspace named '%s' already exists for %s", name, filepath.Base(repo))
 	}
 
 	agentName, st := a.pickAgent(agentChoice)
@@ -219,6 +224,11 @@ func (a *App) openBranchWorkspace(repo, branch, base, agentChoice, pr, prompt st
 	}
 	how := ""
 	switch {
+	case sourceRef != "":
+		if git.HasBranch(repo, branch) {
+			return refuse("review branch %s already exists", branch)
+		}
+		how = "from " + sourceRef
 	case git.HasBranch(repo, branch):
 		how = "on " + branch
 	case git.OnOrigin(repo, branch):
@@ -228,12 +238,12 @@ func (a *App) openBranchWorkspace(repo, branch, base, agentChoice, pr, prompt st
 		}
 		how = "on " + branch
 	default:
+		how = "from origin/" + base
 		infof("Fetching origin/%s for %s…", base, filepath.Base(repo))
 		if errText, ok := git.FetchBase(repo, base); !ok {
 			warnf("%s", errText)
 			return refuse("git fetch of origin/%s failed", base)
 		}
-		how = "from origin/" + base
 	}
 	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
 		return failure(err)
@@ -256,7 +266,11 @@ func (a *App) openBranchWorkspace(repo, branch, base, agentChoice, pr, prompt st
 		case strings.HasPrefix(how, "on"):
 			st = a.placeWorktree(repo, dir, branch, []string{"-c", branch, "--track", "origin/" + branch}, []string{"--track", "-b", branch, "DIR", "origin/" + branch})
 		default:
-			st = a.placeWorktree(repo, dir, "origin/"+base, []string{"--no-track", "-c", branch, "origin/" + base}, []string{"--no-track", "-b", branch, "DIR", "origin/" + base})
+			ref := "origin/" + base
+			if sourceRef != "" {
+				ref = sourceRef
+			}
+			st = a.placeWorktree(repo, dir, ref, []string{"--no-track", "-c", branch, ref}, []string{"--no-track", "-b", branch, "DIR", ref})
 		}
 		if st.Failed() || interrupted() {
 			return st
@@ -269,6 +283,18 @@ func (a *App) openBranchWorkspace(repo, branch, base, agentChoice, pr, prompt st
 			return Status{}
 		}
 		r := records.New(sf)
+		if pendingBoard != nil {
+			// Publish the tab and the claim together, keeping the original
+			// pending record intact for rollback if setup is interrupted.
+			var ok bool
+			r, ok = records.Read(sf)
+			if !ok || r.Str("board_task_id") != pendingBoard.Str("board_task_id") || r.Str("status") != "pending" {
+				return refuse("Board binding changed during setup")
+			}
+			r.SetString("board_running", "true")
+			r.SetString("board_reserved", "false")
+			r.SetString("board_pending_notice", "false")
+		}
 		r.SetString("name", name)
 		r.SetString("repo", repo)
 		r.SetString("path", dir)

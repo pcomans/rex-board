@@ -87,7 +87,7 @@ func (a *App) migrateKeysOnce() error {
 	var errs []error
 	for _, r := range a.workspaces() {
 		repo, name := r.Str("repo"), r.Str("name")
-		if repo == "" || name == "" {
+		if repo == "" || name == "" || r.Str("board_thread") != "" {
 			continue
 		}
 		if want := a.stateFile(repo, name); r.File != want && !exists(want) {

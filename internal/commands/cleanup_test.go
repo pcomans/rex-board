@@ -52,9 +52,37 @@ func TestDeleteRequiresConfirmationAndKeepsBranch(t *testing.T) {
 	if err := os.WriteFile(r.Str("path")+"/ignored-or-uncommitted", []byte("work"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	original := r.Str("path")
+	r.SetString("path", repo)
+	if a.boundCheckout(r) {
+		t.Fatal("accepted main repo as task worktree")
+	}
+	r.SetString("path", original)
+	if err := os.Rename(original, original+"-moved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(original+"-moved", original); err != nil {
+		t.Fatal(err)
+	}
+	if a.boundCheckout(r) {
+		t.Fatal("accepted symlinked worktree")
+	}
+	if err := os.Remove(original); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(original+"-moved", original); err != nil {
+		t.Fatal(err)
+	}
 	a.in = bufio.NewReader(strings.NewReader("no\n"))
 	if st := a.Delete([]string{id(r)}); st.Code == 0 || !isDir(r.Str("path")) {
 		t.Fatalf("refusal: %+v dir=%v", st, isDir(r.Str("path")))
+	}
+	a.in = bufio.NewReader(changeDuringConfirmation{t, r})
+	if st := a.Delete([]string{id(r)}); !st.Failed() || !isDir(original) {
+		t.Fatal("changed cleanup binding accepted")
+	}
+	if err := r.Write(); err != nil {
+		t.Fatal(err)
 	}
 	a.in = bufio.NewReader(strings.NewReader("delete\n"))
 	if st := a.Delete([]string{id(r)}); st.Failed() {
@@ -66,4 +94,16 @@ func TestDeleteRequiresConfirmationAndKeepsBranch(t *testing.T) {
 	if !git.HasBranch(repo, "delete-me") {
 		t.Fatal("task branch was deleted")
 	}
+}
+
+type changeDuringConfirmation struct {
+	t *testing.T
+	r *records.Record
+}
+
+func (c changeDuringConfirmation) Read(p []byte) (int, error) {
+	if err := records.Update(c.r.File, func(r *records.Record) { r.SetString("board_thread", "different") }); err != nil {
+		c.t.Fatal(err)
+	}
+	return copy(p, "delete\n"), nil
 }

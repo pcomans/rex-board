@@ -4,8 +4,10 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pcomans/rex-board/internal/board"
 	"github.com/pcomans/rex-board/internal/records"
@@ -123,6 +125,7 @@ func TestClaimThenOpenKeepsIdentity(t *testing.T) {
 	w, _ := testBoardWatcher(t, s, 1)
 	running := w.bindingByThread("msg_running")
 	running.SetString("board_running", "false")
+	running.SetString("board_claim_actor", "")
 	if err := running.Write(); err != nil {
 		t.Fatal(err)
 	}
@@ -138,14 +141,20 @@ func TestClaimThenOpenKeepsIdentity(t *testing.T) {
 	var task board.TaskView
 	task.Message.ID = "msg_open"
 	task.Message.Channel = "work"
-	task.Message.Text = "open task"
+	task.Message.Text = "Implement API/root under /var/folders/9r/.../repo and create an empty commit"
 	task.Message.Labels = map[string]string{"role": "worker", "board.task": "ready"}
 	task.Task.State = "ready"
 	if err := w.processBoardTask(task); err != nil {
 		t.Fatal(err)
 	}
 	current := w.bindingByThread("msg_open")
-	if current == nil || current.Str("board_claim_actor") != "owned-actor" || current.Str("status") != "active" || current.Str("session_id") != "s-open" {
+	if current == nil {
+		t.Fatal("missing worker binding")
+	}
+	if strings.ContainsAny(current.Str("branch"), "/._") || strings.ContainsAny(current.Str("name"), "/._") {
+		t.Fatalf("path-like task text was not normalized: %+v", current)
+	}
+	if current.Str("board_claim_actor") != "owned-actor" || current.Str("status") != "active" || current.Str("session_id") != "s-open" {
 		t.Fatal("claim identity was lost while opening the task")
 	}
 }
@@ -189,6 +198,86 @@ func TestMessageToBlockedWorkerDoesNotResumeIt(t *testing.T) {
 	current, _ := records.Read(r.File)
 	if current.Str("status") != "closed" || current.Str("board_pending_notice") != "true" {
 		t.Fatalf("blocked worker changed incorrectly: status=%s notice=%s", current.Str("status"), current.Str("board_pending_notice"))
+	}
+}
+
+func TestStaleTerminalChildDoesNotReviveAnUnknownParent(t *testing.T) {
+	w, _ := testBoardWatcher(t, &standIn{}, 1)
+	var task board.TaskView
+	task.Message.ID = "msg_old_child"
+	task.Message.Channel = "work"
+	task.Message.Labels = map[string]string{"parent": "msg_old_parent"}
+	task.Task.State = "completed"
+	if err := w.processBoardTask(task); err != nil {
+		t.Fatal(err)
+	}
+	if w.bindingByThread("msg_old_parent") != nil {
+		t.Fatal("stale child created a parent Lead without an existing binding")
+	}
+}
+
+func TestLongWorkerTitleUsesBoundedOpaqueStateFilename(t *testing.T) {
+	w, _ := testBoardWatcher(t, &standIn{}, 2)
+	w.board.config.MaxActive = 0 // test record creation without starting an agent
+	var task board.TaskView
+	task.Message.ID = "msg_really_long_title"
+	task.Message.Channel = "work"
+	task.Message.Text = strings.Repeat("A very long Board task title ", 60)
+	task.Task.State = "ready"
+	if err := w.startOrResumeWorker(task); err != nil {
+		t.Fatal(err)
+	}
+	r := w.bindingByThread(task.ID())
+	if r == nil || r.Str("board_task_state") != "" {
+		t.Fatalf("created binding = %+v", r)
+	}
+	if len(filepath.Base(r.File)) != len("board--")+20+len(".json") {
+		t.Fatalf("unexpected Board state filename %q", r.File)
+	}
+	if _, ok := records.Read(r.File); !ok {
+		t.Fatal("long-title worker record was not persisted")
+	}
+}
+
+func TestInitialOrdinaryLeadThreadIsReconciled(t *testing.T) {
+	a := testApp(t, &standIn{})
+	b := newBoardRuntime(board.Config{URL: "https://example.invalid/boards/b", Routes: []board.Route{{Channel: "talk", Role: "lead"}}})
+	defer b.Stop()
+	b.client.Run = func(_ context.Context, args ...string) ([]byte, error) {
+		switch args[0] {
+		case "read":
+			return []byte(`{"threads":[{"message":{"id":"msg_before_watcher","channel":"talk","text":"An ordinary parent posted first","deleted":false}}],"cursor":"newer-than-root"}`), nil
+		case "tasks":
+			return []byte(`{"tasks":[],"cursor":"newer-than-root"}`), nil
+		default:
+			t.Fatalf("unexpected Board request %v", args)
+			return nil, nil
+		}
+	}
+	// Idle transport only: no fake coding-agent executable or model result.
+	tail := a.home + "/idle-transport"
+	if err := os.WriteFile(tail, []byte("#!/bin/sh\nsleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	b.client.Vercel = tail
+	done := make(chan struct{})
+	go func() { b.follow(a, "talk"); close(done) }()
+	select {
+	case in := <-b.input:
+		if in.event.Type != "message.posted" || in.event.Message == nil || in.event.Message.ID != "msg_before_watcher" || in.event.Cursor != "" {
+			t.Fatalf("initial event = %+v", in)
+		}
+		if cursor := b.SnapshotCursor(a, "talk"); cursor != "" {
+			t.Fatalf("ordinary snapshot advanced live cursor to %q", cursor)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("ordinary root was lost: %s", logText(a))
+	}
+	b.cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("idle Board transport was not reaped")
 	}
 }
 
@@ -270,5 +359,138 @@ func TestBoardCursorIsDurableAndOpaque(t *testing.T) {
 	}
 	if _, err := os.Stat(w.state + "/board"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLeadControlSessionPerExactChannel(t *testing.T) {
+	a := testApp(t, &standIn{})
+	a.board = newBoardRuntime(board.Config{MaxActive: 3, Routes: []board.Route{
+		{Channel: "one/team", Role: "lead"}, {Channel: "one-team", Role: "lead"},
+	}})
+	defer a.board.Stop()
+	w := a.newWatcher()
+	var labels []string
+	w.rex = &rex.Rex{Run: func(_ bool, args ...string) ([]byte, bool) {
+		switch args[0] {
+		case "new":
+			labels = append(labels, args[1])
+			if len(labels) == 1 {
+				return []byte(`{"session_id":"s1","initial_windows":[{"window_id":"w1"}]}`), true
+			}
+			return []byte(`{"session_id":"s2","initial_windows":[{"window_id":"w3"}]}`), true
+		case "ls":
+			return []byte(`{"sessions":[{"session_id":"s1","label":"control / one/team"}]}`), true
+		case "window":
+			if args[1] == "new" && args[3] == "s1" {
+				return []byte(`{"window_id":"w2"}`), true
+			}
+		}
+		t.Fatalf("unexpected Rex call: %v", args)
+		return nil, false
+	}}
+	for _, root := range []board.Message{{ID: "first", Channel: "one/team"}, {ID: "second", Channel: "one/team"}, {ID: "first", Channel: "one/team"}, {ID: "third", Channel: "one-team"}} {
+		if err := w.processBoardMessage(root.Channel, board.Event{Message: &root}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, second, third := w.bindingByThread("first"), w.bindingByThread("second"), w.bindingByThread("third")
+	if strings.Join(labels, ",") != "control / one/team,control / one-team" || first.Str("session_id") != second.Str("session_id") || first.Str("session_id") == third.Str("session_id") || first.Str("window_id") == second.Str("window_id") || first.Str("path") == second.Str("path") || first.Str("board_profile") == second.Str("board_profile") {
+		t.Fatalf("incorrect Lead grouping: %v, %v", labels, w.workspaces())
+	}
+}
+
+// Board may emit task.ready for a dependent before task.completed for its
+// source. Blocking the first cursor would hide the very event we need.
+func TestReviewReadyBeforeSourceCompletion(t *testing.T) {
+	s := &standIn{answers: map[string]string{
+		ls:                       `{"sessions":[{"session_id":"s9","label":"work"}]}`,
+		"window ls -s s9 --json": `{"revision":1,"session_id":"s9","windows":[{"window_id":"w9","layers":[]},{"window_id":"other","layers":[]}]}`,
+		"window close -s s9 w9":  "",
+	}}
+	w, source := testBoardWatcher(t, s, 2)
+	defer w.board.Stop()
+	git := func(dir string, args ...string) string {
+		t.Helper()
+		out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git(source.Str("repo"), "worktree", "add", "-q", "-b", "running", source.Str("path"), "origin/main")
+	git(source.Str("path"), "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "implementation evidence")
+	want := git(source.Str("path"), "rev-parse", "HEAD")
+	const review = `{"message":{"id":"msg_review","channel":"work","labels":{"source_task":"msg_running"},"task":{"state":"ready","needs":["msg_running"]}}}`
+	claims := 0
+	w.board.client.Run = func(_ context.Context, args ...string) ([]byte, error) {
+		switch args[1] {
+		case "msg_review":
+			return []byte(review), nil
+		case "msg_running":
+			return []byte(`{"message":{"id":"msg_running","channel":"work","task":{"state":"completed"}}}`), nil
+		case "work":
+			return []byte(`{"tasks":[` + review + `]}`), nil
+		case "claim":
+			if args[2] != "msg_review" || status(t, source) != "archived" {
+				t.Fatalf("premature claim: %v", args)
+			}
+			claims++
+			return []byte(`{"task":{"id":"msg_review","channel":"work","task":{"state":"claimed","claim":{"actor":"owned-actor"}}}}`), nil
+		}
+		t.Fatalf("unexpected Board call: %v", args)
+		return nil, nil
+	}
+	run := w.rex.Run
+	w.rex.Run = func(show bool, args ...string) ([]byte, bool) {
+		if args[0] == "new" {
+			return []byte(`{"session_id":"review-session","initial_windows":[{"window_id":"review-window"}]}`), true
+		}
+		return run(show, args...)
+	}
+	deliver := func(typ, id, cursor string) {
+		e := board.Event{Type: typ, Cursor: cursor}
+		e.Payload.ID = id
+		w.handleBoard(boardInput{channel: "work", event: e})
+		if w.board.SnapshotCursor(w.App, "work") != cursor {
+			t.Fatalf("cursor stalled: %s", logText(w.App))
+		}
+	}
+	deliver("task.ready", "msg_review", "first")
+	if claims != 0 || w.bindingByThread("msg_review") != nil {
+		t.Fatal("review started before archive")
+	}
+	deliver("task.completed", "msg_running", "second")
+	r := w.bindingByThread("msg_review")
+	if claims != 1 || r == nil || r.Str("board_source_branch") != "running" || r.Str("branch") == "running" || git(r.Str("path"), "rev-parse", "HEAD") != want {
+		t.Fatalf("review did not receive the exact implementation: %v, %s", r, logText(w.App))
+	}
+}
+
+func TestIdleOwnedClaimStillConsumesCapacity(t *testing.T) {
+	w, r := testBoardWatcher(t, &standIn{}, 1)
+	w.boardAgentStatus("s9", "pane", r, rex.Status{State: "idle"})
+	if got := w.turnSlotsUsed(); got != 1 {
+		t.Fatalf("idle claim consumed %d slots", got)
+	}
+}
+
+func TestReviewWithMissingDependencyIsNeverClaimed(t *testing.T) {
+	w, source := testBoardWatcher(t, &standIn{}, 2)
+	source.SetString("board_task_state", "completed")
+	source.SetString("status", "archived")
+	source.SetString("branch", "main")
+	if err := source.Write(); err != nil {
+		t.Fatal(err)
+	}
+	var review board.TaskView
+	review.Message.ID = "msg_review"
+	review.Message.Channel = "work"
+	review.Message.Labels = map[string]string{"source_task": source.Str("board_task_id")}
+	review.Task.State = "ready"
+	if err := w.processBoardTask(review); err != nil {
+		t.Fatal(err)
+	}
+	if r := w.bindingByThread(review.ID()); r != nil {
+		t.Fatal("missing needs allowed a review binding")
 	}
 }

@@ -97,18 +97,38 @@ func (b *boardRuntime) Start(a *App) <-chan boardInput {
 
 func (b *boardRuntime) follow(a *App, channel string) {
 	ctx := b.ctx
+	route, _ := b.config.RouteFor(channel)
+	var initial string
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 		cursor := b.SnapshotCursor(a, channel)
+		var roots []board.Message
 		if cursor == "" {
+			cursor = initial
+		}
+		if route.Role == "lead" || cursor == "" {
 			var err error
-			cursor, err = b.client.Cursor(ctx, channel)
+			var latest string
+			if route.Role == "lead" {
+				roots, latest, err = b.client.Threads(ctx, channel)
+			} else {
+				latest, err = b.client.Cursor(ctx, channel)
+			}
 			if err != nil {
 				a.logf("Board %s: %v", channel, err)
-				time.Sleep(5 * time.Second)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(5 * time.Second):
+				}
 				continue
+			}
+			if cursor == "" {
+				// Reconnect before the first successful event must replay from
+				// the original read, even when the first effect itself failed.
+				initial, cursor = latest, latest
 			}
 		}
 
@@ -131,6 +151,24 @@ func (b *boardRuntime) follow(a *App, channel string) {
 				a.logf("Board %s: transport task %s state=%q", channel, t.ID(), t.Task.State)
 				select {
 				case b.input <- boardInput{channel: channel, snapshot: &t}:
+				case <-ctx.Done():
+					cancelTail()
+					return
+				}
+			}
+		}
+		if len(roots) > 0 {
+			// A channel cursor is newer than the roots returned with it. Feed
+			// ordinary discussions explicitly; unlike tasks, they have no other
+			// initial snapshot from Tasks above.
+			for _, message := range roots {
+				if message.ID == "" || message.Channel != channel || message.Deleted || message.Task != nil || message.Labels["board.task"] != "" {
+					continue
+				}
+				e := board.Event{Type: "message.posted"}
+				e.Message = &message
+				select {
+				case b.input <- boardInput{channel: channel, event: e}:
 				case <-ctx.Done():
 					cancelTail()
 					return
@@ -202,7 +240,7 @@ func (b *boardRuntime) clearFailure(channel, cursor string) {
 // handler's durable local updates and idempotent dispatch succeed.
 func (w *watcher) handleBoard(in boardInput) {
 	rt := w.board
-	if in.snapshot == nil && rt != nil && rt.eventBlocked(in.channel, in.event.Cursor) {
+	if in.snapshot == nil && in.event.Cursor != "" && rt != nil && rt.eventBlocked(in.channel, in.event.Cursor) {
 		return // no later event may pass a failed effect's cursor
 	}
 	if in.snapshot != nil {
@@ -215,7 +253,18 @@ func (w *watcher) handleBoard(in boardInput) {
 	}
 	var err error
 	if in.snapshot != nil {
-		err = w.processBoardTask(*in.snapshot)
+		t := *in.snapshot
+		if t.Message.Channel != in.channel {
+			return
+		}
+		// A concurrent dispatch may have claimed the task while this
+		// snapshot waited in the input buffer. Never fence on that stale view.
+		if r := w.bindingByThread(t.ID()); r != nil && r.Str("board_claim_actor") != "" {
+			t, err = rt.client.Task(rt.ctx, t.ID())
+		}
+		if err == nil && t.Message.Channel == in.channel {
+			err = w.processBoardTask(t)
+		}
 	} else if id := in.event.TaskID(); id != "" {
 		e := in.event
 		switch e.Type {
@@ -224,7 +273,7 @@ func (w *watcher) handleBoard(in boardInput) {
 		default:
 			var t board.TaskView
 			t, err = rt.client.Task(rt.ctx, id)
-			if err == nil {
+			if err == nil && t.Message.Channel == in.channel {
 				err = w.processBoardTask(t)
 			}
 		}
@@ -235,6 +284,7 @@ func (w *watcher) handleBoard(in boardInput) {
 		return
 	}
 	if err := rt.checkpoint(w.App, in.channel, in.event.Cursor); err != nil {
+		rt.failEvent(in.channel, in.event.Cursor)
 		w.logf("Board cursor %s: %v", in.channel, err)
 		return
 	}
@@ -242,7 +292,7 @@ func (w *watcher) handleBoard(in boardInput) {
 }
 
 func (w *watcher) processBoardMessage(channel string, e board.Event) error {
-	if e.Message == nil {
+	if e.Message == nil || e.Message.Deleted || (e.Message.Channel != "" && e.Message.Channel != channel) {
 		return nil
 	}
 	id := e.Message.ID
@@ -256,10 +306,13 @@ func (w *watcher) processBoardMessage(channel string, e board.Event) error {
 	if !ok {
 		return nil
 	}
-	if state := e.Message.Labels["board.task"]; state != "" {
-		t, err := w.board.client.Task(context.Background(), id)
+	if e.Message.Labels["board.task"] != "" || e.Message.Task != nil {
+		t, err := w.board.client.Task(w.board.ctx, id)
 		if err != nil {
 			return err
+		}
+		if t.Message.Channel != channel {
+			return nil
 		}
 		return w.processBoardTask(t)
 	}
@@ -275,7 +328,7 @@ func (w *watcher) processBoardMessage(channel string, e board.Event) error {
 			return nil
 		}
 	}
-	return w.ensureLead(id, "")
+	return w.ensureLead(channel, id, "")
 }
 
 func (w *watcher) processBoardTask(t board.TaskView) error {
@@ -287,6 +340,12 @@ func (w *watcher) processBoardTask(t board.TaskView) error {
 	}
 	role := w.board.config.Role(t)
 	if role != "lead" && role != "worker" && role != "decision" {
+		return nil
+	}
+	if t.Message.Deleted || board.Mark(t.Task.State) == "" {
+		return nil
+	}
+	if r := w.bindingByThread(t.ID()); r != nil && r.Str("board_role") != "" && r.Str("board_role") != role {
 		return nil
 	}
 	if err := w.syncBoardBinding(t); err != nil {
@@ -324,6 +383,9 @@ func (w *watcher) syncBoardBinding(t board.TaskView) error {
 }
 
 func (w *watcher) bindingByThread(id string) *records.Record {
+	if id == "" {
+		return nil
+	}
 	for _, r := range w.workspaces() {
 		if r.Str("board_thread") == id || r.Str("board_task_id") == id {
 			return r

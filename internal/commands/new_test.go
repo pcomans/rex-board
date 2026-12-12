@@ -28,12 +28,48 @@ func TestFailedNewPreservesPendingBoardBinding(t *testing.T) {
 	if err := r.Write(); err != nil {
 		t.Fatal(err)
 	}
-	if st := a.openBranchWorkspace(repo, "half-board", "main", "", "", ""); !st.Failed() {
+	if st := a.createBranchWorkspace(repo, "half-board", "main", "", "", "", r); !st.Failed() {
 		t.Fatal("New succeeded without a Rex tab")
 	}
 	current, ok := records.Read(r.File)
 	if !ok || current.Str("board_task_id") != "msg_half" || current.Str("board_claim_actor") != "owned-claim" {
 		t.Fatal("failed New discarded the Board task binding")
+	}
+}
+
+func TestBoardSourceBranchSuppliesImplementationCommit(t *testing.T) {
+	a := testApp(t, &standIn{})
+	if err := os.WriteFile(a.agents, []byte("Shell | zsh | | \n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repo := gitRepo(t)
+	dir := a.ws + "/implementation"
+	if out, err := exec.Command("git", "-C", repo, "worktree", "add", "-q", "-b", "implement-change", dir, "origin/main").CombinedOutput(); err != nil {
+		t.Fatalf("implementation worktree: %v\n%s", err, out)
+	}
+	if out, err := exec.Command("git", "-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "implementation-only evidence").CombinedOutput(); err != nil {
+		t.Fatalf("implementation commit: %v\n%s", err, out)
+	}
+	a.rex = &rex.Rex{Run: func(_ bool, args ...string) ([]byte, bool) {
+		if len(args) > 0 && args[0] == "new" {
+			return []byte(`{"session_id":"review-session","initial_windows":[{"window_id":"review-window"}]}`), true
+		}
+		return []byte(`{"sessions":[]}`), true
+	}}
+	r := records.New(boardStateFile(a.state, "review"))
+	r.SetString("status", "pending")
+	r.SetString("board_task_id", "review")
+	r.SetString("board_source_branch", "implement-change")
+	if err := r.Write(); err != nil {
+		t.Fatal(err)
+	}
+	if st := a.createBranchWorkspace(repo, "review-change", "main", "", "", "", r); st.Failed() {
+		t.Fatal(st.Msg)
+	}
+	reviewDir := a.ws + "/" + a.repoKey(repo) + "/review-change"
+	out, err := exec.Command("git", "-C", reviewDir, "log", "-1", "--format=%s").CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) != "implementation-only evidence" {
+		t.Fatalf("review based on %q, %v", strings.TrimSpace(string(out)), err)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -24,7 +25,7 @@ func terminalTaskState(state string) bool {
 
 func boardName(kind, title, id string) string {
 	h := sha256.Sum256([]byte(id))
-	name := repos.Slugify(strings.Split(title, "\n")[0])
+	name := repos.Slugify(strings.NewReplacer("/", "-", ".", "-", "_", "-").Replace(strings.Split(title, "\n")[0]))
 	if len(name) > 48 {
 		name = strings.TrimRight(name[:48], "-")
 	}
@@ -32,6 +33,11 @@ func boardName(kind, title, id string) string {
 		name = kind
 	}
 	return fmt.Sprintf("%s-%s-%x", kind, name, h[:4])
+}
+
+func boardStateFile(state, id string) string {
+	h := sha256.Sum256([]byte(id))
+	return filepath.Join(state, fmt.Sprintf("board--%x.json", h[:10]))
 }
 
 func (w *watcher) boardAgent(t board.TaskView) (string, error) {
@@ -71,10 +77,17 @@ func (w *watcher) nextProfile(role string) string {
 	return ""
 }
 
+// A claimed worker can be idle between turns. Its lease still consumes
+// capacity, and delivering a reply to it doesn't need a second slot.
+func holdsBoardSlot(r *records.Record) bool {
+	return r.Str("board_thread") != "" && (r.Str("board_running") == "true" || r.Str("board_reserved") == "true" ||
+		(r.Str("board_task_state") == "claimed" && r.Str("board_claim_actor") != ""))
+}
+
 func (w *watcher) turnSlotsUsed() int {
 	n := 0
 	for _, r := range w.workspaces() {
-		if r.Str("board_thread") != "" && (r.Str("board_running") == "true" || r.Str("board_reserved") == "true") {
+		if holdsBoardSlot(r) {
 			n++
 		}
 	}
@@ -85,14 +98,14 @@ func (w *watcher) reserveTurn(r *records.Record) error {
 	if r.Str("board_running") == "true" || r.Str("board_reserved") == "true" {
 		return nil
 	}
-	if w.turnSlotsUsed() >= w.board.config.MaxActive {
-		return nil
-	}
 	return records.Update(r.File, func(r *records.Record) { r.SetString("board_reserved", "true") })
 }
 
 func (w *watcher) setAgentEnvironment(r *records.Record) {
 	w.agentEnv = []string{"BOARD_URL=" + w.board.config.URL, "BOARD_PROFILE=" + r.Str("board_profile"), "BOARD_TASK=" + r.Str("board_task_id")}
+	if r.Str("agent") == "fx" && w.fx != "" {
+		w.agentEnv = append(w.agentEnv, "FX_HOME="+w.fx)
+	}
 	if w.board.config.Scope != "" {
 		w.agentEnv = append(w.agentEnv, "VERCEL_ORG_ID="+w.board.config.Scope)
 	}
@@ -100,8 +113,11 @@ func (w *watcher) setAgentEnvironment(r *records.Record) {
 
 func (w *watcher) restoreAgentEnvironment(old []string) { w.agentEnv = old }
 
-func (w *watcher) ensureLead(threadID, taskID string) error {
+func (w *watcher) ensureLead(channel, threadID, taskID string) error {
 	if r := w.bindingByThread(threadID); r != nil {
+		if r.Str("status") == "pending" && r.Str("board_role") == "lead" {
+			return w.openLead(r, false)
+		}
 		return nil // replayed root events don't create duplicate turns
 	}
 	t := board.TaskView{}
@@ -112,8 +128,10 @@ func (w *watcher) ensureLead(threadID, taskID string) error {
 		return err
 	}
 	name := boardName("lead", "conversation", threadID)
-	control := filepath.Join(w.state, "control")
-	r := records.New(w.stateFile(control, name))
+	key := sha256.Sum256([]byte(channel))
+	control := filepath.Join(w.state, "control", fmt.Sprintf("%x", key[:10]))
+	r := records.New(boardStateFile(w.state, threadID))
+	r.SetString("board_channel", channel)
 	r.SetString("name", name)
 	r.SetString("repo", control)
 	r.SetString("path", filepath.Join(control, name))
@@ -160,7 +178,11 @@ func (w *watcher) openLead(r *records.Record, resume bool) error {
 	if !resume {
 		command = append(command, prompt)
 	}
-	sid, wid, opened := w.openWorkspace(r.Str("repo"), r.Str("name"), r.Str("path"), command)
+	label := "control"
+	if channel := r.Str("board_channel"); channel != "" {
+		label += " / " + channel
+	}
+	sid, wid, opened := w.openLabeledWorkspace(r.Str("repo"), label, r.Str("name"), r.Str("path"), command)
 	w.agentEnv = old
 	if !opened {
 		return fmt.Errorf("couldn't open Lead tab")
@@ -197,20 +219,36 @@ func (w *watcher) processWorkerTask(t board.TaskView) error {
 			err = w.fenceWorker(r)
 		}
 	case "ready":
+		if r != nil && r.Str("board_claim_actor") != "" {
+			// The previous lease ended. Stop its tab before reclaiming.
+			if err := w.fenceWorker(r); err != nil {
+				return err
+			}
+		}
 		err = w.startOrResumeWorker(t)
 	case "claimed":
 		if r != nil && r.Str("board_claim_actor") != "" && (t.Task.Claim == nil || t.Task.Claim.Actor != r.Str("board_claim_actor")) {
 			return w.fenceWorker(r)
 		}
-		if r != nil && r.Str("board_need_resume") == "true" {
+		if r == nil || r.Str("board_claim_actor") == "" {
+			return nil
+		}
+		if r.Str("status") == "pending" {
+			return w.openWorker(r)
+		}
+		if r.Str("board_need_resume") == "true" {
 			if err := w.notifyExistingBinding(r); err != nil {
 				return err
 			}
 			return records.Update(r.File, func(r *records.Record) { r.SetString("board_need_resume", "false") })
 		}
 	}
-	if parent := t.Label("parent"); parent != "" && (t.Task.State == "blocked" || t.Task.State == "completed" || t.Task.State == "failed" || t.Task.State == "canceled") {
-		return errors.Join(err, w.notifyBoardConversation(parent))
+	// Board makes the parent ready after its last prerequisite. Waking it
+	// on each success can start an integration turn before it has a claim.
+	if parent := t.Label("parent"); parent != "" && (t.Task.State == "blocked" || t.Task.State == "failed" || t.Task.State == "canceled") {
+		if lead := w.bindingByThread(parent); lead != nil && lead.Str("board_role") == "lead" {
+			return errors.Join(err, w.notifyBoardConversation(parent))
+		}
 	}
 	return err
 }
@@ -235,7 +273,7 @@ func (w *watcher) startOrResumeWorker(t board.TaskView) error {
 			return err
 		}
 		name := boardName("task", t.Message.Text, t.ID())
-		r = records.New(w.stateFile(repo, name))
+		r = records.New(boardStateFile(w.state, t.ID()))
 		r.SetString("name", name)
 		r.SetString("repo", repo)
 		r.SetString("path", w.ws+"/"+w.repoKey(repo)+"/"+name)
@@ -244,8 +282,27 @@ func (w *watcher) startOrResumeWorker(t board.TaskView) error {
 		r.SetString("board_task_id", t.ID())
 		r.SetString("board_role", "worker")
 		r.SetString("board_profile", w.nextProfile("worker"))
+		r.SetString("board_parent", t.Label("parent"))
 		r.SetString("status", "pending")
 		r.SetString("created_at", epoch.Now())
+	}
+	if r.Str("status") == "pending" {
+		sourceID := t.Label("source_task")
+		if sourceID != "" {
+			source := w.bindingByThread(sourceID)
+			// Ready can arrive before the source completion event. Never
+			// block that event's cursor. Archival dispatches ready tasks
+			// again after the final branch (including any WIP) is saved.
+			if !slices.Contains(t.Task.Needs, sourceID) || source == nil || source.Str("board_role") != "worker" ||
+				source.Str("repo") != r.Str("repo") || source.Str("board_task_state") != "completed" || source.Str("status") != "archived" ||
+				source.Str("branch") == "" || !git.HasBranch(r.Str("repo"), source.Str("branch")) {
+				w.logf("Board review %s: waiting for archived implementation dependency %s in the same repo", t.ID(), sourceID)
+				return nil
+			}
+			r.SetString("board_source_branch", source.Str("branch"))
+		} else if r.Str("board_source_branch") != "" {
+			return nil
+		}
 		if err := r.Write(); err != nil {
 			return err
 		}
@@ -285,33 +342,24 @@ func (w *watcher) claimAndStart(r *records.Record, t board.TaskView) error {
 }
 
 func (w *watcher) openWorker(r *records.Record) error {
-	current, _ := records.Read(r.File)
+	current, ok := records.Read(r.File)
+	if !ok {
+		return fmt.Errorf("cannot read claimed binding %s", r.File)
+	}
 	r = current
 	old := w.agentEnv
 	w.setAgentEnvironment(r)
 	defer w.restoreAgentEnvironment(old)
 	if r.Str("status") == "pending" {
-		metadata := map[string]string{}
-		for _, key := range []string{"board_thread", "board_task_id", "board_role", "board_profile", "board_claim_actor", "board_task_state", "board_parent", "board_cleanup"} {
-			metadata[key] = r.Str(key)
-		}
 		base, ok := git.DefaultBranch(r.Str("repo"))
 		if !ok {
 			return fmt.Errorf("can't determine default branch of %s", r.Str("repo"))
 		}
-		st := w.openBranchWorkspace(r.Str("repo"), r.Str("name"), base, r.Str("agent"), "", workerPrompt(r.Str("board_task_id")))
+		st := w.createBranchWorkspace(r.Str("repo"), r.Str("name"), base, r.Str("agent"), "", workerPrompt(r.Str("board_task_id")), r)
 		if st.Failed() {
 			return fmt.Errorf("create Board worker (exit %d): %s", st.Code, st.Msg)
 		}
-		return records.Update(r.File, func(current *records.Record) {
-			current.SetString("status", "active")
-			for key, value := range metadata {
-				current.SetString(key, value)
-			}
-			current.SetString("board_running", "true")
-			current.SetString("board_reserved", "false")
-			current.SetString("board_pending_notice", "false")
-		})
+		return nil
 	}
 	return w.resumeManagedBinding(r)
 }
@@ -322,14 +370,20 @@ func (w *watcher) processLeadTask(t board.TaskView) error {
 		if t.Task.State == "claimed" || t.Task.State == "completed" || t.Task.State == "canceled" {
 			return nil // never adopt another actor's claim or recover into a terminal parent
 		}
-		return w.ensureLead(t.ID(), t.ID())
+		return w.ensureLead(t.Message.Channel, t.ID(), t.ID())
 	}
 	if t.Task.State == "completed" || t.Task.State == "canceled" {
 		return w.closeLead(r)
 	}
+	if t.Task.State == "claimed" && (t.Task.Claim == nil || t.Task.Claim.Actor == "" || t.Task.Claim.Actor != r.Str("board_claim_actor")) {
+		if r.Str("board_claim_actor") != "" {
+			return w.closeLead(r)
+		}
+		return nil
+	}
 	// A ready parent is claimed only for its post-dependency integration check.
 	// Initial planning/ordinary conversation deliberately uses no worker claim.
-	if t.Task.State == "ready" && (len(t.Task.Needs) > 0 || t.Task.Epoch > 0) && r.Str("board_running") != "true" && r.Str("board_reserved") != "true" {
+	if t.Task.State == "ready" && (len(t.Task.Needs) > 0 || t.Task.Epoch > 0) && !holdsBoardSlot(r) && w.turnSlotsUsed() < w.board.config.MaxActive {
 		if err := w.reserveTurn(r); err != nil {
 			return err
 		}
@@ -358,20 +412,20 @@ func (w *watcher) processDecisionTask(t board.TaskView) error {
 
 func (w *watcher) notifyBoardConversation(id string) error {
 	r := w.bindingByThread(id)
-	if r == nil {
+	if r == nil || terminalTaskState(r.Str("board_task_state")) {
 		return nil
 	}
 	if err := records.Update(r.File, func(r *records.Record) { r.SetString("board_pending_notice", "true") }); err != nil {
 		return err
 	}
-	if r.Str("board_role") == "worker" {
+	if r.Str("board_role") == "worker" || r.Str("board_claim_actor") != "" {
 		t, err := w.board.client.Task(w.board.ctx, id)
 		if err != nil {
 			return err
 		}
 		if t.Task.State != "claimed" || t.Task.Claim == nil || t.Task.Claim.Actor == "" || t.Task.Claim.Actor != r.Str("board_claim_actor") {
-			if parent := r.Str("board_parent"); parent != "" {
-				return w.notifyBoardConversation(parent)
+			if parent := w.bindingByThread(r.Str("board_parent")); parent != nil && parent.Str("board_role") == "lead" {
+				return w.notifyBoardConversation(parent.Str("board_thread"))
 			}
 			return nil // fenced until a ready transition and fresh claim
 		}
@@ -387,7 +441,7 @@ func (w *watcher) notifyHeldBinding(r *records.Record, held bool) error {
 	if r.Str("board_running") == "true" || (!held && r.Str("board_reserved") == "true") {
 		return nil
 	}
-	if !held && w.turnSlotsUsed() >= w.board.config.MaxActive {
+	if !held && !holdsBoardSlot(r) && w.turnSlotsUsed() >= w.board.config.MaxActive {
 		return nil
 	}
 	if r.Str("status") != "active" {
@@ -452,7 +506,7 @@ func (w *watcher) restartManagedBinding(r *records.Record) error {
 	if r.Str("board_role") == "lead" {
 		return w.openLead(r, true)
 	}
-	if w.turnSlotsUsed() >= w.board.config.MaxActive {
+	if !holdsBoardSlot(r) && w.turnSlotsUsed() >= w.board.config.MaxActive {
 		return nil
 	}
 	old := w.agentEnv
@@ -471,6 +525,7 @@ func (w *watcher) restartManagedBinding(r *records.Record) error {
 func (w *watcher) fenceWorker(r *records.Record) error {
 	if r.Str("status") != "active" {
 		return records.Update(r.File, func(r *records.Record) {
+			r.SetString("board_claim_actor", "")
 			r.SetString("board_running", "false")
 			r.SetString("board_reserved", "false")
 		})
@@ -486,7 +541,9 @@ func (w *watcher) fenceWorker(r *records.Record) error {
 	}); err != nil {
 		return err
 	}
-	w.processNextBoardTasks()
+	if r.Str("board_task_state") != "completed" && r.Str("board_task_state") != "ready" {
+		w.processNextBoardTasks()
+	}
 	return nil
 }
 
@@ -544,7 +601,7 @@ func readProcessesForBoard(w *watcher, pid int) (string, []string, bool) {
 
 func (w *watcher) renewBoardClaims() {
 	for _, r := range w.workspaces() {
-		if r.Str("board_claim_actor") == "" || r.Str("board_task_state") != "claimed" || r.Str("status") == "archived" || r.Str("status") == "deleted" {
+		if r.Str("board_claim_actor") == "" || r.Str("board_task_state") != "claimed" || r.Str("status") != "active" {
 			continue
 		}
 		if err := w.board.client.Renew(w.board.ctx, r.Str("board_task_id"), r.Str("board_profile"), time.Duration(w.board.config.LeaseSeconds)*time.Second); err != nil {
