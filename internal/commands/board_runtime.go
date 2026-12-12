@@ -121,7 +121,7 @@ func (b *boardRuntime) Start(a *App) <-chan boardInput {
 	}
 	b.started = true
 	for _, r := range a.workspaces() {
-		if b.routed(r) && ownsLease(r) {
+		if b.routed(r) && hasLocalClaim(r) {
 			b.startLeaseLocked(a, r)
 		}
 	}
@@ -424,14 +424,29 @@ func (w *watcher) processBoardTask(t board.TaskView) error {
 	if _, ok := w.board.config.RouteFor(t.Message.Channel); !ok {
 		return nil
 	}
-	role := w.board.config.Role(t)
-	if role != "lead" && role != "worker" && role != "decision" {
-		return nil
-	}
 	if t.Message.Deleted || board.Mark(t.Task.State) == "" {
 		return nil
 	}
+	role := w.board.config.Role(t)
+	// Labels route new work. Lifecycle events still belong to the original
+	// tab, even if the owner has since edited or removed the role label.
 	if r := w.bindingByThread(t.ID()); r != nil && r.Str("board_role") != "" && r.Str("board_role") != role {
+		if t.Task.State == "ready" || t.Task.State == "claimed" {
+			// Don't start a different role or re-open the old one.
+			if !hasLocalClaim(r) || t.Task.HeldBy(leaseOwner(r)) {
+				return nil
+			}
+			if err := w.syncBoardBinding(t); err != nil {
+				return err
+			}
+			if r.Str("board_role") == "lead" {
+				return w.closeLead(r)
+			}
+			return w.fenceWorker(r)
+		}
+		role = r.Str("board_role")
+	}
+	if role != "lead" && role != "worker" && role != "decision" {
 		return nil
 	}
 	if err := w.syncBoardBinding(t); err != nil {
@@ -456,6 +471,9 @@ func (w *watcher) syncBoardBinding(t board.TaskView) error {
 		r.SetString("board_channel", t.Message.Channel)
 		r.SetString("board_task_id", t.ID())
 		r.SetString("board_task_state", t.Task.State)
+		if hasLocalClaim(r) && !t.Task.HeldBy(leaseOwner(r)) {
+			r.SetString("board_fencing", "true")
+		}
 		r.SetString("board_cleanup", t.Label("cleanup"))
 		r.SetString("board_parent", t.Label("parent"))
 		if t.Label("cleanup") == "" {

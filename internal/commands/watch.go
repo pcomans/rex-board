@@ -178,8 +178,8 @@ func (w *watcher) reloadBoard() {
 	}
 	if old != nil {
 		for _, r := range w.workspaces() {
-			if old.routed(r) && ownsLease(r) && (w.board == nil || !w.board.routed(r)) {
-				if err := w.expireLease(r.File, r.Str("board_claim_actor"), r.Str("board_until")); err != nil {
+			if old.routed(r) && hasLocalClaim(r) && (w.board == nil || !w.board.routed(r)) {
+				if err := w.expireLease(r.File, leaseOwner(r), r.Str("board_until")); err != nil {
 					w.logf("retiring claim: %v", err)
 				}
 			}

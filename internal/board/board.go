@@ -49,6 +49,18 @@ type Task struct {
 	Reason string   `json:"reason"`
 }
 
+// The same profile can reclaim the same task. Only a new claim changes
+// the epoch. Renewing the current lease changes its deadline.
+type LeaseOwner struct {
+	Actor string
+	Epoch int
+}
+
+func (t Task) HeldBy(owner LeaseOwner) bool {
+	return owner.Actor != "" && owner.Epoch > 0 && t.State == "claimed" && t.Claim != nil &&
+		t.Claim.Actor == owner.Actor && t.Epoch == owner.Epoch
+}
+
 // Claim identifies a task lease. Tokens are deliberately not represented:
 // rex-board never stores or prints them.
 type Claim struct {

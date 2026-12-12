@@ -64,7 +64,7 @@ func (w *watcher) boardAgent(t board.TaskView) (string, error) {
 func (w *watcher) nextProfile(role string) string {
 	used := map[string]bool{}
 	for _, r := range w.workspaces() {
-		if r.Str("board_profile") != "" && !terminalTaskState(r.Str("board_task_state")) {
+		if r.Str("board_profile") != "" && (!terminalTaskState(r.Str("board_task_state")) || hasLocalClaim(r)) {
 			used[r.Str("board_profile")] = true
 		}
 	}
@@ -81,7 +81,7 @@ func (w *watcher) nextProfile(role string) string {
 // capacity, and delivering a reply to it doesn't need a second slot.
 func holdsBoardSlot(r *records.Record) bool {
 	return r.Str("board_thread") != "" && (r.Str("board_running") == "true" || r.Str("board_reserved") == "true" ||
-		(r.Str("board_task_state") == "claimed" && r.Str("board_claim_actor") != ""))
+		hasLocalClaim(r))
 }
 
 func (w *watcher) turnSlotsUsed() int {
@@ -163,7 +163,7 @@ func (w *watcher) openLead(r *records.Record, resume bool) error {
 	if !ok {
 		return nil
 	}
-	if r.Str("board_claim_actor") != current.Str("board_claim_actor") || (current.Str("board_claim_actor") != "" && !leaseActive(current)) {
+	if leaseOwner(r) != leaseOwner(current) || (current.Str("board_claim_actor") != "" && !leaseActive(current)) {
 		return fmt.Errorf("Lead claim changed before launch")
 	}
 	r = current
@@ -233,7 +233,7 @@ func (w *watcher) processWorkerTask(t board.TaskView) error {
 			err = w.startOrResumeWorker(t)
 		}
 	case "claimed":
-		if r != nil && r.Str("board_claim_actor") != "" && (t.Task.Claim == nil || t.Task.Claim.Actor != r.Str("board_claim_actor")) {
+		if r != nil && r.Str("board_claim_actor") != "" && !t.Task.HeldBy(leaseOwner(r)) {
 			return w.fenceWorker(r)
 		}
 		if r == nil || r.Str("board_claim_actor") == "" {
@@ -393,10 +393,10 @@ func (w *watcher) processLeadTask(t board.TaskView) error {
 	if t.Task.State == "completed" || t.Task.State == "canceled" {
 		return w.closeLead(r)
 	}
-	if t.Task.State == "claimed" && t.Task.Claim != nil && t.Task.Claim.Actor != "" && t.Task.Claim.Actor == r.Str("board_claim_actor") && r.Str("board_pending_notice") == "true" && r.Str("board_reserved") == "true" {
+	if t.Task.HeldBy(leaseOwner(r)) && r.Str("board_pending_notice") == "true" && r.Str("board_reserved") == "true" {
 		return w.notifyHeldBinding(r, true)
 	}
-	if t.Task.State == "claimed" && (t.Task.Claim == nil || t.Task.Claim.Actor == "" || t.Task.Claim.Actor != r.Str("board_claim_actor")) {
+	if t.Task.State == "claimed" && !t.Task.HeldBy(leaseOwner(r)) {
 		if r.Str("board_claim_actor") != "" {
 			return w.closeLead(r)
 		}
@@ -456,7 +456,7 @@ func (w *watcher) notifyBoardConversation(id string) error {
 		if err != nil {
 			return err
 		}
-		if t.Task.State != "claimed" || t.Task.Claim == nil || t.Task.Claim.Actor == "" || t.Task.Claim.Actor != r.Str("board_claim_actor") {
+		if !t.Task.HeldBy(leaseOwner(r)) {
 			if parent := w.bindingByThread(r.Str("board_parent")); r.Str("board_role") == "worker" && parent != nil && parent.Str("board_role") == "lead" {
 				if err := w.notifyBoardConversation(parent.Str("board_thread")); err != nil {
 					return err
@@ -541,7 +541,7 @@ func (w *watcher) restartManagedBinding(r *records.Record) error {
 	// A verified exit before the resume prompt was delivered means the
 	// preferred conversation failed to start. Do not loop on the same ID.
 	fresh := r.Str("board_need_prompt") == "true" && r.Str("status") == "active"
-	if r.Str("board_role") == "worker" && (!validWorkerLease(r.File) || (r.Str("status") != "archived" && !w.boundCheckout(r))) {
+	if r.Str("board_role") == "worker" && (!validWorkerLease(r) || (r.Str("status") != "archived" && !w.boundCheckout(r))) {
 		return fmt.Errorf("cannot verify the retained worker checkout")
 	}
 	if r.Str("status") == "active" {
@@ -604,7 +604,7 @@ func (w *watcher) archiveCompletedWorker(r *records.Record) error {
 		return nil
 	}
 	w.logf("Board worker %s: fencing for completed archive", r.Str("name"))
-	if r.Str("status") == "active" {
+	if r.Str("status") == "active" || hasLocalClaim(r) {
 		if err := w.fenceWorker(r); err != nil {
 			return err
 		}
@@ -714,7 +714,7 @@ func (w *watcher) checkResumes() {
 		}
 		if r.Str("board_role") == "worker" || r.Str("board_claim_actor") != "" {
 			task, err := w.board.client.Task(w.board.ctx, r.Str("board_task_id"))
-			if err != nil || task.Task.State != "claimed" || task.Task.Claim == nil || task.Task.Claim.Actor == "" || task.Task.Claim.Actor != r.Str("board_claim_actor") {
+			if err != nil || !task.Task.HeldBy(leaseOwner(r)) {
 				continue
 			}
 		}

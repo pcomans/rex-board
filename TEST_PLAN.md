@@ -1,6 +1,6 @@
 # rex-board acceptance test plan
 
-Use [REQUIREMENTS.md](REQUIREMENTS.md) as the contract. Run every case on one recorded commit. A passing suite alone does not establish acceptance. Record results separately in [TEST_RESULTS.md](TEST_RESULTS.md).
+Use [REQUIREMENTS.md](REQUIREMENTS.md) as the contract. Run every case on one recorded commit. A passing suite alone does not establish acceptance. Record results on the pull request, including the commit tested for each retest.
 
 ## Run protocol
 
@@ -72,6 +72,8 @@ The section numbers refer to REQUIREMENTS.md. **Local** includes focused tests a
 | T36 | 4, 15, 16 | Live · Compare pre/post run sessions, processes, temporary directories, test roots and exact grant pairs. Check interrupted cleanup separately. | No new residue. Teardown stops test activity, deletes only its roots, removes deny before owner for verified pairs, and leaves unrelated resources intact. |
 
 ## Review regression checks
+
+- T21–T24. In a private synthetic channel, claim, renew, release and reclaim the same task with one profile. Renewal keeps the epoch and reclaim changes it. Replay the new claim against the old binding and verify the old worker stops. Change the role label during a claim, then cancel the task. The original tab must close. With a stand-in Rex, fail that close once and confirm the old slot stays occupied until closure succeeds.
 
 - T21, T22 and T24. With a short lease, observe two renewals of a real worker, then terminate just its verified agent process and leave the wrapper tab open. The deadline must stop advancing, the old tab must close at expiry and the next claim must reuse the checkout. Check the new window ID and a subsequent renewal.
 - T21 and T24. With a stand-in Rex, run lease expiry during the call that opens a replacement tab. The stale result must close only the returned tab, preserve edits and leave no prompt or slot reserved. A concurrent extension of the same claim must survive publication.

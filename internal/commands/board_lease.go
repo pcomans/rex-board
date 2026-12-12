@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -13,13 +14,24 @@ import (
 	"github.com/pcomans/rex-board/internal/records"
 )
 
-func ownsLease(r *records.Record) bool {
-	return r.Str("board_claim_actor") != "" && r.Str("board_task_state") == "claimed"
+func leaseOwner(r *records.Record) board.LeaseOwner {
+	epoch, _ := strconv.Atoi(r.Str("board_claim_epoch"))
+	return board.LeaseOwner{Actor: r.Str("board_claim_actor"), Epoch: epoch}
 }
 
-func validWorkerLease(file string) bool {
-	r, ok := records.Read(file)
-	return ok && leaseActive(r)
+// Keep the local reservation until Rex confirms the old execution stopped,
+// even if the Board state has already advanced.
+func hasLocalClaim(r *records.Record) bool {
+	return r.Str("board_claim_actor") != ""
+}
+
+func ownsLease(r *records.Record) bool {
+	return hasLocalClaim(r) && leaseOwner(r).Epoch > 0 && r.Str("board_task_state") == "claimed" && r.Str("board_fencing") != "true"
+}
+
+func validWorkerLease(before *records.Record) bool {
+	r, ok := records.Read(before.File)
+	return ok && leaseOwner(r) == leaseOwner(before) && leaseActive(r)
 }
 
 func leaseActive(r *records.Record) bool {
@@ -28,6 +40,8 @@ func leaseActive(r *records.Record) bool {
 
 func clearLease(r *records.Record) {
 	r.SetNull("board_claim_actor")
+	r.SetNull("board_claim_epoch")
+	r.SetNull("board_fencing")
 	r.SetNull("board_until")
 	r.SetString("board_running", "false")
 	r.SetString("board_reserved", "false")
@@ -63,7 +77,7 @@ func (w *watcher) claimFailed(r *records.Record, t board.TaskView, err error) er
 
 func (w *watcher) recordClaim(r *records.Record, t board.TaskView) error {
 	claim := t.Task.Claim
-	if !leaseDeadline(claim.Until).After(time.Now()) {
+	if t.Task.Epoch <= 0 || !leaseDeadline(claim.Until).After(time.Now()) {
 		err := fmt.Errorf("missing or expired lease")
 		if update := w.claimFailed(r, t, err); update != nil {
 			return update
@@ -73,6 +87,8 @@ func (w *watcher) recordClaim(r *records.Record, t board.TaskView) error {
 	if err := records.Update(r.File, func(r *records.Record) {
 		r.SetString("board_task_state", "claimed")
 		r.SetString("board_claim_actor", claim.Actor)
+		r.SetInt("board_claim_epoch", t.Task.Epoch)
+		r.SetNull("board_fencing")
 		r.SetString("board_until", claim.Until)
 		if r.Str("board_role") == "lead" {
 			r.SetString("board_pending_notice", "true")
@@ -118,10 +134,10 @@ func (b *boardRuntime) startLeaseLocked(a *App, r *records.Record) {
 	}()
 }
 
-// Compare both actor and deadline under the record lock. An old timer must
+// Compare actor, epoch and deadline under the record lock. An old timer must
 // never affect a tab opened under a subsequent claim by the same profile.
-func sameLease(r *records.Record, actor, until string) bool {
-	return ownsLease(r) && r.Str("board_claim_actor") == actor && r.Str("board_until") == until
+func sameLease(r *records.Record, owner board.LeaseOwner, until string) bool {
+	return hasLocalClaim(r) && leaseOwner(r) == owner && r.Str("board_until") == until
 }
 
 // Rex reports the wrapper as the foreground process. Track the actual
@@ -210,7 +226,7 @@ func (a *App) leaseAgentPresent(r *records.Record, p *leaseProcess) bool {
 func (a *App) publishManagedTab(before *records.Record, sid, wid string, resume bool) error {
 	published := false
 	err := records.Update(before.File, func(cur *records.Record) {
-		for _, key := range []string{"status", "board_identity", "board_thread", "board_task_id", "board_role", "board_claim_actor", "session_id", "window_id"} {
+		for _, key := range []string{"status", "board_identity", "board_thread", "board_task_id", "board_role", "board_claim_actor", "board_claim_epoch", "session_id", "window_id"} {
 			if cur.Str(key) != before.Str(key) {
 				return
 			}
@@ -250,7 +266,7 @@ func (a *App) publishManagedTab(before *records.Record, sid, wid string, resume 
 func (b *boardRuntime) superviseLease(ctx context.Context, a *App, r *records.Record, process *leaseProcess) {
 	defer process.close()
 	unverified := false
-	actor, until := r.Str("board_claim_actor"), r.Str("board_until")
+	owner, until := leaseOwner(r), r.Str("board_until")
 	interval := time.Duration(b.config.RenewSeconds) * time.Second
 	for {
 		deadline := leaseDeadline(until)
@@ -260,10 +276,10 @@ func (b *boardRuntime) superviseLease(ctx context.Context, a *App, r *records.Re
 		case <-time.After(min(interval, time.Until(deadline))):
 		}
 		current, ok := records.Read(r.File)
-		if !ok || !sameLease(current, actor, until) {
+		if !ok || !sameLease(current, owner, until) {
 			return
 		}
-		lost := !time.Now().Before(deadline)
+		lost := !ownsLease(current) || !time.Now().Before(deadline)
 		// Pending and closed workers cannot renew an idle reservation forever.
 		if !lost && current.Str("status") != "active" {
 			continue
@@ -279,13 +295,13 @@ func (b *boardRuntime) superviseLease(ctx context.Context, a *App, r *records.Re
 			}
 			unverified = false
 			call, cancel := context.WithDeadline(ctx, deadline)
-			next, err := b.client.Renew(call, id, r.Str("board_profile"), actor, time.Duration(b.config.LeaseSeconds)*time.Second)
+			next, err := b.client.Renew(call, id, r.Str("board_profile"), owner, time.Duration(b.config.LeaseSeconds)*time.Second)
 			if errors.Is(err, board.ErrClaimLost) {
 				lost = true
 			} else if err != nil {
 				t, readErr := b.client.Task(call, id)
 				if readErr == nil {
-					lost = t.Task.State != "claimed" || t.Task.Claim == nil || t.Task.Claim.Actor != actor
+					lost = !t.Task.HeldBy(owner)
 					if !lost {
 						next = t.Task.Claim.Until
 					}
@@ -299,16 +315,24 @@ func (b *boardRuntime) superviseLease(ctx context.Context, a *App, r *records.Re
 			if !lost && leaseDeadline(next).After(deadline) {
 				updated := false
 				if err := records.Update(r.File, func(cur *records.Record) {
-					if sameLease(cur, actor, until) {
-						cur.SetString("board_until", next)
-						updated = true
-					}
-				}); err == nil {
-					if !updated {
+					if !sameLease(cur, owner, until) {
 						return
 					}
-					until = next
-					continue
+					if !ownsLease(cur) {
+						lost = true
+						return
+					}
+
+					cur.SetString("board_until", next)
+					updated = true
+				}); err == nil {
+					if updated {
+						until = next
+						continue
+					}
+					if !lost {
+						return
+					}
 				}
 			}
 			if !lost {
@@ -318,7 +342,7 @@ func (b *boardRuntime) superviseLease(ctx context.Context, a *App, r *records.Re
 		if ctx.Err() != nil {
 			return
 		}
-		if err := a.expireLease(r.File, actor, until); err == nil {
+		if err := a.expireLease(r.File, owner, until); err == nil {
 			select {
 			case b.input <- boardInput{capacityChanged: true}:
 			case <-ctx.Done():
@@ -335,15 +359,16 @@ func (b *boardRuntime) superviseLease(ctx context.Context, a *App, r *records.Re
 	}
 }
 
-func (a *App) expireLease(file, actor, until string) error {
+func (a *App) expireLease(file string, owner board.LeaseOwner, until string) error {
 	var failure error
 	err := records.Update(file, func(r *records.Record) {
-		if !sameLease(r, actor, until) {
+		if !sameLease(r, owner, until) {
 			return
 		}
 		if r.Str("status") == "active" {
 			// Only this exact tab. Never destroy an entire session from a timer.
 			if !a.leaseRex.CloseWindow(r.Str("session_id"), r.Str("window_id")) {
+				r.SetString("board_fencing", "true")
 				failure = fmt.Errorf("could not close expired worker")
 				return
 			}

@@ -2,6 +2,7 @@ package commands
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -51,7 +52,7 @@ func TestOldDeadlineCannotCloseRenewedClaim(t *testing.T) {
 	w, r := testBoardWatcher(t, s, 1)
 	defer w.board.Stop()
 	w.leaseRex = w.rex
-	if err := w.expireLease(r.File, r.Str("board_claim_actor"), "2020-01-01T00:00:00Z"); err != nil {
+	if err := w.expireLease(r.File, leaseOwner(r), "2020-01-01T00:00:00Z"); err != nil {
 		t.Fatal(err)
 	}
 	if len(s.calls) != 0 || status(t, r) != "active" {
@@ -333,7 +334,7 @@ func TestWorkerLeaseExpiresDuringRestore(t *testing.T) {
 	w.rex.Run = func(show bool, args ...string) ([]byte, bool) {
 		if args[0] == "new" {
 			// The timer still sees the old closed tab while Rex is opening.
-			if err := w.expireLease(r.File, r.Str("board_claim_actor"), r.Str("board_until")); err != nil {
+			if err := w.expireLease(r.File, leaseOwner(r), r.Str("board_until")); err != nil {
 				t.Fatal(err)
 			}
 			return []byte(`{"session_id":"s-open","initial_windows":[{"window_id":"w-open"}]}`), true
@@ -417,5 +418,70 @@ func TestExpiredLeadCannotPublishReplacementTab(t *testing.T) {
 	}
 	if err := w.publishManagedTab(r, "sid", "wid", false); err == nil || s.called("window close -s sid wid") != 1 || status(t, r) != "closed" {
 		t.Fatal("published a tab after the deadline but before timer cleanup")
+	}
+}
+
+// Redacted task roots from one hosted CLI 69.0.0 lifecycle. The owner
+// released the task, reclaimed with the same profile, edited role and canceled.
+func TestHostedClaimTransitions(t *testing.T) {
+	const first = `{"id":"msg_running","channel":"work","labels":{"role":"worker"},"task":{"state":"claimed","epoch":1,"claim":{"actor":"claim-before-test","until":"2026-12-12T15:28:53.122Z"}}}`
+	const reclaimed = `{"id":"msg_running","channel":"work","labels":{"role":"worker"},"task":{"state":"claimed","epoch":2,"claim":{"actor":"claim-before-test","until":"2026-12-12T15:28:57.865Z"}}}`
+	const changed = `{"id":"msg_running","channel":"work","labels":{"role":"lead"},"task":{"state":"claimed","epoch":2,"claim":{"actor":"claim-before-test","until":"2026-12-12T15:28:57.865Z"}}}`
+	const canceled = `{"id":"msg_running","channel":"work","labels":{"role":"lead"},"task":{"state":"canceled","epoch":2,"claim":null}}`
+	for _, tc := range []struct{ name, before, after string }{
+		{"same profile reclaims", first, reclaimed},
+		{"cancel after relabel", changed, canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var start, next board.TaskView
+			if json.Unmarshal([]byte(tc.before), &start) != nil || json.Unmarshal([]byte(tc.after), &next) != nil {
+				t.Fatal("task shape")
+			}
+			s := &standIn{}
+			w, r := testBoardWatcher(t, s, 1)
+			defer w.board.Stop()
+			w.leaseRex = w.rex
+			r.SetInt("board_claim_epoch", start.Task.Epoch)
+			r.SetString("board_running", "false")
+			if err := r.Write(); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.processBoardTask(start); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.processBoardTask(next); err == nil {
+				t.Fatal("ignored failed Rex close")
+			}
+			cur, _ := records.Read(r.File)
+			if cur.Str("status") != "active" || leaseActive(cur) || w.turnSlotsUsed() != 1 || w.nextProfile("worker") == "worker-1" || !sameLease(cur, leaseOwner(r), r.Str("board_until")) {
+				t.Fatal("failed close must retain capacity and timer without allowing delivery")
+			}
+			s.answers = map[string]string{"window close -s s9 w9": ""}
+			if err := w.expireLease(r.File, leaseOwner(r), r.Str("board_until")); err != nil {
+				t.Fatal(err)
+			}
+			cur, _ = records.Read(r.File)
+			if cur.Str("status") != "closed" || hasLocalClaim(cur) || w.turnSlotsUsed() != 0 || s.called("window close") != 1 {
+				t.Fatal("did not finish closing original tab")
+			}
+		})
+	}
+}
+
+func TestPriorEpochCannotCloseReplacement(t *testing.T) {
+	s := &standIn{}
+	w, r := testBoardWatcher(t, s, 1)
+	defer w.board.Stop()
+	w.leaseRex = w.rex
+	old := leaseOwner(r)
+	r.SetInt("board_claim_epoch", old.Epoch+1)
+	if err := r.Write(); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.expireLease(r.File, old, r.Str("board_until")); err != nil {
+		t.Fatal(err)
+	}
+	if s.called("window close") != 0 || status(t, r) != "active" {
+		t.Fatal("old epoch closed replacement tab")
 	}
 }

@@ -27,6 +27,7 @@ func testBoardWatcher(t *testing.T, s *standIn, max int) (*watcher, *records.Rec
 	running.SetString("board_profile", "worker-1")
 	running.SetString("board_task_state", "claimed")
 	running.SetString("board_claim_actor", "claim-before-test")
+	running.SetInt("board_claim_epoch", 1)
 	running.SetString("board_until", "2099-01-01T00:00:00Z")
 	running.SetString("board_running", "true")
 	if err := running.Write(); err != nil {
@@ -135,7 +136,7 @@ func TestClaimThenOpenKeepsIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.board.client.Run = func(_ context.Context, _ ...string) ([]byte, error) {
-		return []byte(`{"task":{"id":"msg_open","channel":"work","labels":{"board.task":"claimed"},"task":{"state":"claimed","claim":{"actor":"owned-actor","until":"2099-01-01T00:00:00Z"}}},"claim":{"actor":"owned-actor","until":"2099-01-01T00:00:00Z"}}`), nil
+		return []byte(`{"task":{"id":"msg_open","channel":"work","labels":{"board.task":"claimed"},"task":{"state":"claimed","epoch":1,"claim":{"actor":"owned-actor","until":"2099-01-01T00:00:00Z"}}},"claim":{"actor":"owned-actor","until":"2099-01-01T00:00:00Z"}}`), nil
 	}
 	w.rex = &rex.Rex{Run: func(_ bool, args ...string) ([]byte, bool) {
 		if len(args) > 0 && args[0] == "new" {
@@ -442,7 +443,7 @@ func TestReviewReadyBeforeSourceCompletion(t *testing.T) {
 				t.Fatalf("premature claim: %v", args)
 			}
 			claims++
-			return []byte(`{"task":{"id":"msg_review","channel":"work","task":{"state":"claimed","claim":{"actor":"owned-actor","until":"2099-01-01T00:00:00Z"}}}}`), nil
+			return []byte(`{"task":{"id":"msg_review","channel":"work","task":{"state":"claimed","epoch":1,"claim":{"actor":"owned-actor","until":"2099-01-01T00:00:00Z"}}}}`), nil
 		}
 		t.Fatalf("unexpected Board call: %v", args)
 		return nil, nil
@@ -641,6 +642,7 @@ func TestLeadVerificationOnStartAndWake(t *testing.T) {
 	}
 	r.SetString("board_task_state", "claimed")
 	r.SetString("board_claim_actor", "owner+lead-1")
+	r.SetInt("board_claim_epoch", 1)
 	for _, prompt := range []string{leadPrompt(board.Config{}, "parent", ""), leadPrompt(board.Config{}, "parent", "parent"), boardWakePrompt(r)} {
 		if !strings.Contains(prompt, "Leave the parent open") || !strings.Contains(prompt, "Only after all checks pass") {
 			t.Fatal("missing failure or success condition for parent completion")

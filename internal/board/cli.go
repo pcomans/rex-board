@@ -189,20 +189,25 @@ func (c *Client) Claim(ctx context.Context, id, profile string, lease time.Durat
 	return c.taskWrite(ctx, "claim", id, profile, fmt.Sprintf("%ds", int(lease/time.Second)))
 }
 
-// ErrClaimLost means the renewal positively identified a different owner.
-var ErrClaimLost = errors.New("Board claim belongs to another actor")
+// ErrClaimLost means Board no longer confirms this particular claim.
+var ErrClaimLost = errors.New("Board claim changed")
 
-// Renew extends an existing claim under the same Board profile.
-func (c *Client) Renew(ctx context.Context, id, profile, actor string, lease time.Duration) (string, error) {
+// The CLI renews by task ID and profile, without an epoch argument. Check
+// both sides of the call so a replacement claim cannot be adopted locally.
+func (c *Client) Renew(ctx context.Context, id, profile string, owner LeaseOwner, lease time.Duration) (string, error) {
+	current, err := c.Task(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if !current.Task.HeldBy(owner) {
+		return "", ErrClaimLost
+	}
 	t, err := c.taskWrite(ctx, "renew", id, profile, fmt.Sprintf("%ds", int(lease/time.Second)))
 	if err != nil {
 		return "", err
 	}
-	if t.Task.Claim != nil && t.Task.Claim.Actor != "" && t.Task.Claim.Actor != actor {
+	if !t.Task.HeldBy(owner) {
 		return "", ErrClaimLost
-	}
-	if actor == "" || t.Task.State != "claimed" || t.Task.Claim == nil || t.Task.Claim.Actor != actor {
-		return "", fmt.Errorf("Board renewal did not confirm the owner of task %s", id)
 	}
 	return t.Task.Claim.Until, nil
 }

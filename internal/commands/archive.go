@@ -315,7 +315,7 @@ func (a *App) restore(args []string, freshPrompt string) Status {
 		}
 		command = append(command, freshPrompt)
 	}
-	if r.Str("board_role") == "worker" && (!a.boundCheckout(r) || !validWorkerLease(r.File)) {
+	if r.Str("board_role") == "worker" && (!a.boundCheckout(r) || !validWorkerLease(r)) {
 		return refuse("cannot verify the retained checkout or worker lease")
 	}
 	cmd := a.managedCommand(command)

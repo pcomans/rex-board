@@ -11,7 +11,7 @@ func (w *watcher) verifyDelivery(r *records.Record) error {
 	if r.Str("board_role") == "worker" && !w.boundCheckout(r) {
 		return fmt.Errorf("cannot verify worker checkout")
 	}
-	if (r.Str("board_role") == "worker" || r.Str("board_claim_actor") != "") && !validWorkerLease(r.File) {
+	if (r.Str("board_role") == "worker" || r.Str("board_claim_actor") != "") && !validWorkerLease(r) {
 		return fmt.Errorf("lease no longer active")
 	}
 	return nil
@@ -48,7 +48,7 @@ func (w *watcher) boardAgentStatus(sid, bid string, r *records.Record, s rex.Sta
 	if s.State == "idle" && needPrompt {
 		if r.Str("board_role") == "worker" || r.Str("board_claim_actor") != "" {
 			task, err := w.board.client.Task(w.board.ctx, r.Str("board_task_id"))
-			if err != nil || task.Task.State != "claimed" || task.Task.Claim == nil || task.Task.Claim.Actor == "" || task.Task.Claim.Actor != r.Str("board_claim_actor") {
+			if err != nil || !task.Task.HeldBy(leaseOwner(r)) {
 				return
 			}
 		}

@@ -289,7 +289,7 @@ func (a *App) createBranchWorkspace(repo, branch, base, agentChoice, pr, prompt 
 					return failure(err)
 				}
 			}
-			if pendingBoard.Str("board_role") == "worker" && !validWorkerLease(sf) {
+			if pendingBoard.Str("board_role") == "worker" && !validWorkerLease(pendingBoard) {
 				return refuse("worker lease expired during checkout")
 			}
 		}
@@ -326,7 +326,7 @@ func (a *App) createBranchWorkspace(repo, branch, base, agentChoice, pr, prompt 
 				if cur.Str("status") != "pending" || cur.Str("board_task_id") != pendingBoard.Str("board_task_id") {
 					return
 				}
-				if cur.Str("board_role") == "worker" && (!leaseActive(cur) || cur.Str("board_claim_actor") != pendingBoard.Str("board_claim_actor")) {
+				if cur.Str("board_role") == "worker" && (!leaseActive(cur) || leaseOwner(cur) != leaseOwner(pendingBoard)) {
 					return
 				}
 				publish(cur)

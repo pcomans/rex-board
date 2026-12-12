@@ -133,9 +133,9 @@ There is one kernel-locked watcher/dispatcher per machine. Durable worktrees are
 
 After reconnecting, the dispatcher pauses new claims if it cannot verify which managed panes are occupied. Failed startup listings retry from the saved replay point. A failed claim triggers a fresh read of that task after a delay.
 
-Each owned claim renews independently of checkout and dispatch work. The watcher identifies the agent in its managed pane and tracks that process through macOS. An idle agent can renew. If the agent exits or the watcher cannot verify it, the shell left in the tab cannot extend the lease. Exit alone never completes a task.
+Each owned claim renews independently of checkout and dispatch work. Board assigns a new claim number (epoch) each time a task is claimed, even by the same profile. The watcher checks the full actor and epoch before resuming or renewing a claim and checks the renewal response again. The watcher identifies the agent in its managed pane and tracks that process through macOS. An idle agent can renew. If the agent exits or the watcher cannot verify it, the shell left in the tab cannot extend the lease. Exit alone never completes a task.
 
-If renewal is ambiguous, rex-board checks ownership again. A different owner or an expired lease triggers closure of the managed tab. A cleanup request cannot override this check. If a claim ends while Rex is opening a replacement tab, the watcher rejects the replacement, asks Rex to close only that tab and keeps the checkout.
+If renewal is ambiguous, rex-board checks ownership again. A different owner, a new epoch or an expired lease triggers closure of the managed tab. Editing the role label cannot prevent cancellation from reaching the original tab. If Rex cannot confirm closure, the old claim still occupies a slot and cannot receive work. A cleanup request cannot override this check. If a claim ends while Rex is opening a replacement tab, the watcher rejects the replacement, asks Rex to close only that tab and keeps the checkout.
 
 Closing a worker tab keeps its checkout for recovery. Before resuming, the dispatcher verifies the repository, branch, worktree and claim. It ignores status reports from other panes and leaves an unrecognized foreground program alone when a reply arrives.
 
@@ -159,7 +159,7 @@ rex-board version
 
 ## Development and verification
 
-The [acceptance plan](TEST_PLAN.md) maps each requirement to a check and its expected outcome. See [test results](TEST_RESULTS.md) for evidence and remaining gaps.
+The [acceptance plan](TEST_PLAN.md) maps each requirement to a check and its expected outcome. Record the tested commit, outcomes and remaining gaps in the pull request.
 
 ```sh
 ./build.sh

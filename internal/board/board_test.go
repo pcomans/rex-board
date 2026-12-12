@@ -129,7 +129,10 @@ func TestClientTaskCalls(t *testing.T) {
 	var calls [][]string
 	c.Run = func(_ context.Context, args ...string) ([]byte, error) {
 		calls = append(calls, append([]string(nil), args...))
-		return []byte(`{"task":{"message":{"id":"msg_opaque","channel":"work"},"task":{"state":"claimed","claim":{"actor":"new-owned-claim","until":"earlier"}}},"claim":{"epoch":1,"until":"later"}}`), nil
+		if args[0] == "read" {
+			return []byte(`{"message":{"id":"msg_opaque","task":{"state":"claimed","epoch":1,"claim":{"actor":"new-owned-claim"}}}}`), nil
+		}
+		return []byte(`{"task":{"message":{"id":"msg_opaque","channel":"work"},"task":{"state":"claimed","epoch":1,"claim":{"actor":"new-owned-claim","until":"earlier"}}},"claim":{"epoch":1,"until":"later"}}`), nil
 	}
 	claimed, err := c.Claim(context.Background(), "msg_opaque", "worker", 5*time.Minute)
 	if err != nil {
@@ -138,7 +141,7 @@ func TestClientTaskCalls(t *testing.T) {
 	if claimed.Task.Claim.Actor != "new-owned-claim" || claimed.Task.Claim.Until != "later" {
 		t.Fatalf("claim normalization lost owned claim: %+v", claimed.Task.Claim)
 	}
-	if _, err := c.Renew(context.Background(), "msg_opaque", "worker", claimed.Task.Claim.Actor, 5*time.Minute); err != nil {
+	if _, err := c.Renew(context.Background(), "msg_opaque", "worker", LeaseOwner{claimed.Task.Claim.Actor, 1}, 5*time.Minute); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Release(context.Background(), "msg_opaque", "worker"); err != nil {
@@ -146,6 +149,7 @@ func TestClientTaskCalls(t *testing.T) {
 	}
 	want := [][]string{
 		{"tasks", "claim", "msg_opaque", "--as", "worker", "--json", "--lease", "300s"},
+		{"read", "msg_opaque", "--json"},
 		{"tasks", "renew", "msg_opaque", "--as", "worker", "--json", "--lease", "300s"},
 		{"tasks", "release", "msg_opaque", "--as", "worker", "--json"},
 	}
@@ -215,10 +219,13 @@ func TestRenewRequiresExactActor(t *testing.T) {
 		c.Run = func(_ context.Context, args ...string) ([]byte, error) {
 			var task TaskView
 			task.Message.ID = "msg_opaque"
-			task.Task = Task{State: "claimed", Claim: &Claim{Actor: actor, Until: "later"}}
+			task.Task = Task{State: "claimed", Epoch: 1, Claim: &Claim{Actor: actor, Until: "later"}}
+			if args[0] == "read" {
+				return json.Marshal(task)
+			}
 			return json.Marshal(map[string]TaskView{"task": task})
 		}
-		_, err := c.Renew(context.Background(), "msg_opaque", "worker", "owner+worker", 5*time.Minute)
+		_, err := c.Renew(context.Background(), "msg_opaque", "worker", LeaseOwner{"owner+worker", 1}, 5*time.Minute)
 		if (err == nil) != (actor == "owner+worker") {
 			t.Errorf("renewal for %q: %v", actor, err)
 		}
@@ -236,5 +243,33 @@ func TestOversizedTailRecordReapsTransport(t *testing.T) {
 	_, done := c.Tail(ctx, "work", "")
 	if err := <-done; err == nil || ctx.Err() != nil {
 		t.Fatalf("oversized record did not stop tail promptly: %v", err)
+	}
+}
+
+func TestRenewCannotAdoptReplacementClaim(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		before, after, calls int
+	}{
+		{"already reclaimed", 2, 2, 1}, {"reclaimed during renewal", 1, 2, 2}, {"unknown epoch", 0, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewClient(validConfig())
+			calls := 0
+			c.Run = func(_ context.Context, args ...string) ([]byte, error) {
+				calls++
+				var task TaskView
+				task.Message.ID = "msg_opaque"
+				task.Task = Task{State: "claimed", Epoch: tc.before, Claim: &Claim{Actor: "owner+worker", Until: "later"}}
+				if args[0] == "read" {
+					return json.Marshal(task)
+				}
+				task.Task.Epoch = tc.after
+				return json.Marshal(map[string]TaskView{"task": task})
+			}
+			if _, err := c.Renew(context.Background(), "msg_opaque", "worker", LeaseOwner{"owner+worker", 1}, time.Minute); err != ErrClaimLost || calls != tc.calls {
+				t.Fatalf("renew returned %v after %d calls", err, calls)
+			}
+		})
 	}
 }
