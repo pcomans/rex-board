@@ -97,6 +97,38 @@ func TestBoardLaunchBarrier(t *testing.T) {
 	}
 }
 
+func TestCodexBoardShell(t *testing.T) {
+	t.Setenv("REX_BOARD_SMOKE", "")
+	for _, command := range [][]string{{"codex", "prompt"}, {"codex", "resume", "--last"}} {
+		w, r := testBoardWatcher(t, &standIn{}, 1)
+		defer w.board.Stop()
+		w.board.config.Scope = "sample-team"
+		r.SetString("agent", "Codex")
+		r.SetString("status", "closed")
+		if err := r.Write(); err != nil {
+			t.Fatal(err)
+		}
+		w.rex = &rex.Rex{Run: func(_ bool, args ...string) ([]byte, bool) {
+			if args[0] != "new" {
+				return nil, false
+			}
+			i := slices.Index(args, "codex")
+			want := []string{"codex",
+				"-c", `shell_environment_policy.set.BOARD_URL="https://example.invalid/api/board"`,
+				"-c", `shell_environment_policy.set.BOARD_PROFILE="worker-1"`,
+				"-c", `shell_environment_policy.set.BOARD_TASK="msg_running"`,
+				"-c", `shell_environment_policy.set.VERCEL_ORG_ID="sample-team"`}
+			if i < 0 || !slices.Equal(args[i:], append(want, command[1:]...)) {
+				t.Fatalf("unexpected Codex launch: %q", args)
+			}
+			return []byte(`{"session_id":"s2","initial_windows":[{"window_id":"w2"}]}`), true
+		}}
+		if _, _, ok := w.openManagedWindow(r, r.Str("repo"), "repo", "task", r.Str("path"), command); !ok {
+			t.Fatal("Codex launch failed")
+		}
+	}
+}
+
 func TestBoardPromptRecovery(t *testing.T) {
 	for _, outcome := range []string{"ack", "working", "done", "closed", "closed-with-reply"} {
 		t.Run(outcome, func(t *testing.T) {
@@ -104,6 +136,7 @@ func TestBoardPromptRecovery(t *testing.T) {
 			defer w.board.Stop()
 			clearLease(r)
 			r.SetString("board_role", "lead")
+			r.SetString("agent", "Codex")
 			r.SetString("board_block", "b9")
 			r.SetString("board_pending_notice", "true")
 			r.SetString("board_notice_id", "reply-1")
@@ -117,6 +150,9 @@ func TestBoardPromptRecovery(t *testing.T) {
 					return nil, false
 				}
 				sends++
+				if args[len(args)-1] != "\x1b[200~"+boardWakePrompt(r)+"\x1b[201~\r" {
+					t.Fatal("Codex needs Enter after the paste ends")
+				}
 				cur, _ := records.Read(r.File)
 				if !deliveryPending(cur) || !holdsBoardSlot(cur) || cur.Str("board_sent_notice") != "reply-1" || cur.Str("board_need_prompt") == "true" {
 					t.Fatal("missing pre-send reservation")

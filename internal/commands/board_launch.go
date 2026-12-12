@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -49,6 +50,16 @@ func (a *App) openManagedWindow(r *records.Record, repo, label, name, dir string
 	}
 	if a.board.config.Scope != "" {
 		env = append(env, "VERCEL_ORG_ID="+a.board.config.Scope)
+	}
+	if r.Str("agent") == "Codex" {
+		// Codex 0.177.3 can run tools in a shell that does not inherit
+		// the TUI environment. Set only this launch's Board variables.
+		args := []string{command[0]}
+		for _, assignment := range env[1:] {
+			key, value, _ := strings.Cut(assignment, "=")
+			args = append(args, "-c", "shell_environment_policy.set."+key+"="+strconv.Quote(value))
+		}
+		command = append(args, command[1:]...)
 	}
 	command = append(env, command...)
 	wrapper := append([]string{"sh", "-c", `"$1" board-launch "$2" "$3" || exit 1; shift 3; "$@"; exec "${SHELL:-/bin/zsh}" -l`, "rex-board-agent", a.self, r.File, token}, command...)

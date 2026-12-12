@@ -113,7 +113,9 @@ Task labels:
 
 ### Intake and promotion
 
-The dispatcher sets `BOARD_PROFILE` for each agent so the CLI uses the assigned identity automatically. Lead reads the whole original thread. If it only needs an answer, it replies as its own profile and remains available for follow-up. If it needs coding work, Lead creates small worker tasks first, with routing/parent labels, and promotes the original thread with its `needs` already installed. Parent completion requires the final integration check. The Lead is instructed to request missing evidence or arrange a follow-up and leave the parent open when verification fails. Board itself does not evaluate the proof.
+The dispatcher sets `BOARD_PROFILE` for each agent so the CLI uses the assigned identity automatically. For Codex, Rex also sets the Board variables in the tool shell for each launch and resume. Follow-ups use bracketed paste followed by Enter so Codex submits the whole prompt. Existing Codex tabs need a relaunch to pick up the shell settings.
+
+Lead reads the whole original thread. If it only needs an answer, it replies as its own profile and remains available for follow-up. If it needs coding work, Lead creates small worker tasks first, with routing/parent labels, and promotes the original thread with its `needs` already installed. Parent completion requires the final integration check. The Lead is instructed to request missing evidence or arrange a follow-up and leave the parent open when verification fails. Board itself does not evaluate the proof.
 
 Leads can coordinate by replying in each other’s configured Board threads and using full @handles. A reply wakes the Lead for that thread. The dispatcher checks the full actor identity before suppressing a self-reply. If several decisions arrive during one turn, the next prompt includes each distinct decision thread. There is no global mention listener.
 

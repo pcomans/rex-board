@@ -42,7 +42,13 @@ func (w *watcher) sendBoardPrompt(r *records.Record, bid string) error {
 			(cur.Has("board_block") && cur.Str("board_block") != bid) || cur.Str("board_need_prompt") != r.Str("board_need_prompt") {
 			return
 		}
-		text = boardWakePrompt(cur) + "\r"
+		text = boardWakePrompt(cur)
+		if cur.Str("agent") == "Codex" {
+			// Without bracketed paste Codex can treat the final Enter
+			// as part of a burst of text and leave the prompt in the editor.
+			text = "\x1b[200~" + text + "\x1b[201~"
+		}
+		text += "\r"
 		cur.SetString("board_block", bid)
 		cur.SetString("board_send_at", at)
 		cur.SetString("board_reserved", "true")
