@@ -193,7 +193,7 @@ go test ./e2e/... -v -count=1 -timeout 15m
 
 `TestBoardSmoke` checks a direct task, an ordinary question and a follow-up in the same tab. `TestBoardWorkflowSmoke` posts before startup, verifies the parent and its dependencies, and compares the exact Git commit IDs on the archived branches. The permission driver limits approvals to the test threads, creation of the synthetic children, Board metadata, Git inspection, and the specified empty commit. Cleanup removes the test roots and revokes each test channel’s deny grant before its owner grant.
 
-To inspect fx activity in a workspace, use `fx sessions`, `fx sessions --live`, or `fx session last --tail 5 --json`. For fx 0.0.20, the raw trace at `$FX_HOME/sessions/v2/<id>/log.jsonl` also includes tool calls from unfinished turns. The default home is `~/.fx`. The smoke tests use a temporary fx home and remove it on exit.
+To inspect fx activity in a workspace, use `fx sessions`, `fx sessions --live`, or `fx session last --tail 5 --json`. For fx 0.0.20, the raw trace at `$FX_HOME/sessions/v2/<id>/log.jsonl` also includes tool calls from unfinished turns. The default home is `~/.fx`. Each live test sets a temporary `FX_HOME` for traces and `XDG_CONFIG_HOME` for Rex settings and Board claims. The watcher and its agents share these directories until teardown.
 
 ## Current limits
 

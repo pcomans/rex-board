@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -37,7 +38,12 @@ func (a *App) openManagedWindow(r *records.Record, repo, label, name, dir string
 		return "", "", false
 	}
 	r.SetString("board_launch", token)
-	env := []string{"env", "BOARD_URL=" + a.board.config.URL, "BOARD_PROFILE=" + r.Str("board_profile"), "BOARD_TASK=" + r.Str("board_task_id")}
+	env := []string{"env", "BOARD_URL=" + a.board.config.URL,
+		"BOARD_PROFILE=" + r.Str("board_profile"), "BOARD_TASK=" + r.Str("board_task_id")}
+	// Only smoke agents share the watcher’s disposable claim and settings directory.
+	if config := os.Getenv("XDG_CONFIG_HOME"); os.Getenv("REX_BOARD_SMOKE") == "1" && config != "" {
+		env = append(env, "XDG_CONFIG_HOME="+config)
+	}
 	if r.Str("agent") == "fx" && a.fx != "" {
 		env = append(env, "FX_HOME="+a.fx)
 	}

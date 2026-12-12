@@ -21,6 +21,9 @@ func TestBoardLaunchBarrier(t *testing.T) {
 			w, r := testBoardWatcher(t, &standIn{}, 1)
 			defer w.board.Stop()
 			w.board.config.Scope = "sample-team"
+			configHome := t.TempDir()
+			t.Setenv("XDG_CONFIG_HOME", configHome)
+			t.Setenv("REX_BOARD_SMOKE", "")
 			r.SetString("agent", "fx")
 			w.fx = t.TempDir()
 			r.SetString("status", "closed")
@@ -33,6 +36,9 @@ func TestBoardLaunchBarrier(t *testing.T) {
 				if args[0] == "new" {
 					current, ok := records.Read(r.File)
 					ticket = current.Str("board_launch")
+					if slices.Contains(args, "XDG_CONFIG_HOME="+configHome) {
+						t.Fatal("normal launch overrode Rex config directory")
+					}
 					for _, want := range []string{"BOARD_URL=" + w.board.config.URL, "BOARD_PROFILE=worker-1", "BOARD_TASK=msg_running", "VERCEL_ORG_ID=sample-team", "FX_HOME=" + w.fx} {
 						if !slices.Contains(args, want) {
 							t.Fatalf("missing launch argument %q", want)

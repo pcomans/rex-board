@@ -42,6 +42,7 @@ func TestBoardWorkflowSmoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.RemoveAll(root)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
 	logFile, _ := os.Create(filepath.Join(root, "watcher.log"))
 	defer logFile.Close()
 	failure := func(format string, args ...any) {
