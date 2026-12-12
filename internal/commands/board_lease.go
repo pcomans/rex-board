@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"syscall"
 	"time"
 
 	"github.com/pcomans/rex-board/internal/board"
+	"github.com/pcomans/rex-board/internal/epoch"
 	"github.com/pcomans/rex-board/internal/records"
 )
 
@@ -106,7 +109,7 @@ func (b *boardRuntime) startLeaseLocked(a *App, r *records.Record) {
 	go func() {
 		defer b.wg.Done()
 		defer cancel()
-		b.superviseLease(ctx, a, r)
+		b.superviseLease(ctx, a, r, &leaseProcess{})
 		b.mu.Lock()
 		if guard := b.leases[r.File]; guard != nil && guard.ctx == ctx {
 			delete(b.leases, r.File)
@@ -121,7 +124,132 @@ func sameLease(r *records.Record, actor, until string) bool {
 	return ownsLease(r) && r.Str("board_claim_actor") == actor && r.Str("board_until") == until
 }
 
-func (b *boardRuntime) superviseLease(ctx context.Context, a *App, r *records.Record) {
+// Rex reports the wrapper as the foreground process. Track the actual
+// child with a kernel exit notification so each renewal need not run ps.
+// A queue belongs to one tab launch and one lease supervisor.
+type leaseProcess struct {
+	window string
+	queue  *os.File
+}
+
+func (p *leaseProcess) close() {
+	if p.queue != nil {
+		p.queue.Close()
+		p.queue = nil
+	}
+}
+
+func (p *leaseProcess) track(pid int) bool {
+	fd, err := syscall.Kqueue()
+	if err != nil {
+		return false
+	}
+	syscall.CloseOnExec(fd)
+	var event syscall.Kevent_t
+	syscall.SetKevent(&event, pid, syscall.EVFILT_PROC, syscall.EV_ADD)
+	event.Fflags = syscall.NOTE_EXIT | syscall.NOTE_EXEC
+	if _, err := syscall.Kevent(fd, []syscall.Kevent_t{event}, nil, nil); err != nil {
+		syscall.Close(fd)
+		return false
+	}
+	p.queue = os.NewFile(uintptr(fd), "agent exit")
+	return true
+}
+
+func (p *leaseProcess) alive() bool {
+	var event [1]syscall.Kevent_t
+	n, err := syscall.Kevent(int(p.queue.Fd()), nil, event[:], &syscall.Timespec{})
+	// Remember exit, even after consuming the event. A login shell (or a
+	// new process reusing the PID) cannot inherit this launch's claim.
+	if n > 0 {
+		p.close()
+	}
+	return err == nil && n == 0
+}
+
+// The wrapper stays open in a login shell after an agent exits. Idle agents
+// still own their slot, but a window or a last-known status is not proof of life.
+// Use the independent Rex connection, never the watcher's mutable event view.
+func (a *App) leaseAgentPresent(r *records.Record, p *leaseProcess) bool {
+	if wid := r.Str("window_id"); wid == p.window {
+		return p.queue != nil && p.alive()
+	}
+	p.close()
+	sid, bid := r.Str("session_id"), r.Str("board_block")
+	if bid == "" {
+		view, ok := a.leaseRex.SessionView(sid)
+		if !ok {
+			return false
+		}
+		win, ok := rexWindow(view, r.Str("window_id"))
+		blocks := managedBlocks(r, win)
+		if !ok || len(blocks) != 1 {
+			return false
+		}
+		bid = blocks[0]
+	}
+	proc, ok := a.leaseRex.PaneProcess(sid, bid)
+	if !ok || proc.Foreground == nil || proc.Foreground.PID <= 0 {
+		return false
+	}
+	procs, ok := readProcesses()
+	if !ok {
+		return false
+	}
+	name, pid, found := procs.agentPID(a.loadAgents(), proc.Foreground.PID)
+	if !found || name != r.Str("agent") || !p.track(pid) {
+		return false
+	}
+	p.window = r.Str("window_id")
+	return p.alive()
+}
+
+// Publish the tab and its turn flags together, under the same lock used by
+// expireLease. Renewal may extend the deadline during launch. Losing the
+// claim must never turn a late Rex response into a new active binding.
+func (a *App) publishManagedTab(before *records.Record, sid, wid string, resume bool) error {
+	published := false
+	err := records.Update(before.File, func(cur *records.Record) {
+		for _, key := range []string{"status", "board_identity", "board_thread", "board_task_id", "board_role", "board_claim_actor", "session_id", "window_id"} {
+			if cur.Str(key) != before.Str(key) {
+				return
+			}
+		}
+		if (cur.Str("board_role") == "worker" || cur.Str("board_claim_actor") != "") && !leaseActive(cur) {
+			return
+		}
+		cur.SetString("status", "active")
+		cur.SetString("session_id", sid)
+		cur.SetString("window_id", wid)
+		cur.SetNull("archived_at")
+		cur.SetNull("board_block")
+		cur.SetString("board_running", fmt.Sprint(!resume))
+		cur.SetString("board_reserved", fmt.Sprint(resume))
+		cur.SetString("board_need_prompt", fmt.Sprint(resume))
+		if cur.Str("board_role") == "worker" {
+			cur.SetString("last_active", epoch.Now())
+		}
+		if !resume {
+			cur.SetNull("board_decision_notice")
+			cur.SetString("board_pending_notice", "false")
+		}
+		published = true
+	})
+	if err == nil && published {
+		return nil
+	}
+	if err == nil {
+		err = errors.New("Board binding or claim changed during launch")
+	}
+	if !a.rex.CloseWindow(sid, wid) {
+		return fmt.Errorf("%w; could not close unpublished tab %s in %s", err, wid, sid)
+	}
+	return err
+}
+
+func (b *boardRuntime) superviseLease(ctx context.Context, a *App, r *records.Record, process *leaseProcess) {
+	defer process.close()
+	unverified := false
 	actor, until := r.Str("board_claim_actor"), r.Str("board_until")
 	interval := time.Duration(b.config.RenewSeconds) * time.Second
 	for {
@@ -142,6 +270,14 @@ func (b *boardRuntime) superviseLease(ctx context.Context, a *App, r *records.Re
 		}
 		if !lost {
 			id := r.Str("board_task_id")
+			if !a.leaseAgentPresent(current, process) {
+				if !unverified {
+					a.logf("Board %s: cannot verify live agent, suspending renewal until the agent is verified or the lease expires", id)
+				}
+				unverified = true
+				continue
+			}
+			unverified = false
 			call, cancel := context.WithDeadline(ctx, deadline)
 			next, err := b.client.Renew(call, id, r.Str("board_profile"), actor, time.Duration(b.config.LeaseSeconds)*time.Second)
 			if errors.Is(err, board.ErrClaimLost) {

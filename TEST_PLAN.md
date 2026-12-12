@@ -73,6 +73,8 @@ The section numbers refer to REQUIREMENTS.md. **Local** includes focused tests a
 
 ## Review regression checks
 
+- T21, T22 and T24. With a short lease, observe two renewals of a real worker, then terminate just its verified agent process and leave the wrapper tab open. The deadline must stop advancing, the old tab must close at expiry and the next claim must reuse the checkout. Check the new window ID and a subsequent renewal.
+- T21 and T24. With a stand-in Rex, run lease expiry during the call that opens a replacement tab. The stale result must close only the returned tab, preserve edits and leave no prompt or slot reserved. A concurrent extension of the same claim must survive publication.
 - T03, T06–T08 and T34. Change the Board URL or scope, invalidate the configuration, then disable background work. Old bindings and cursors stay isolated, old listeners exit and disabled services stop. A failed listing retries before event delivery. An oversized event must release the tail process.
 - T11 and T25. Deliver a reply from another actor with the same profile name and two distinct decision requests during a turn. The reply wakes the Lead and both decisions reach the next prompt once.
 - T15–T17. Advance the source branch after archive and interrupt review startup. Retry at the recorded commit on a separate checkout. During the live run, match the local Lead claim to Board before completion and confirm release after closure.

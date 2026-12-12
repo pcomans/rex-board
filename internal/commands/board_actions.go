@@ -163,6 +163,9 @@ func (w *watcher) openLead(r *records.Record, resume bool) error {
 	if !ok {
 		return nil
 	}
+	if r.Str("board_claim_actor") != current.Str("board_claim_actor") || (current.Str("board_claim_actor") != "" && !leaseActive(current)) {
+		return fmt.Errorf("Lead claim changed before launch")
+	}
 	r = current
 	if !resume && !holdsBoardSlot(r) && w.turnSlotsUsed() >= w.board.config.MaxActive {
 		return nil // pending until another turn ends
@@ -197,25 +200,13 @@ func (w *watcher) openLead(r *records.Record, resume bool) error {
 	if !opened {
 		return fmt.Errorf("couldn't open Lead tab")
 	}
+	if err := w.publishManagedTab(r, sid, wid, resume); err != nil {
+		return err
+	}
 	if resume {
 		w.snapshotSoon()
 	}
-	return records.Update(r.File, func(r *records.Record) {
-		r.SetString("status", "active")
-		r.SetString("session_id", sid)
-		r.SetString("window_id", wid)
-		r.SetNull("board_block")
-		r.SetString("board_running", fmt.Sprint(!resume))
-		r.SetString("board_reserved", fmt.Sprint(resume))
-		r.SetString("board_need_prompt", fmt.Sprint(resume))
-		if !resume {
-			r.SetNull("board_decision_notice")
-			r.SetString("board_pending_notice", "false")
-		}
-		if resume {
-			r.SetNull("archived_at")
-		}
-	})
+	return nil
 }
 
 func (w *watcher) processWorkerTask(t board.TaskView) error {
@@ -584,14 +575,7 @@ func (w *watcher) restartManagedBinding(r *records.Record) error {
 	if !fresh {
 		w.snapshotSoon()
 	}
-	return records.Update(r.File, func(r *records.Record) {
-		r.SetString("board_reserved", fmt.Sprint(!fresh))
-		r.SetString("board_need_prompt", fmt.Sprint(!fresh))
-		r.SetString("board_running", fmt.Sprint(fresh))
-		if fresh {
-			r.SetString("board_pending_notice", "false")
-		}
-	})
+	return nil
 }
 
 func (w *watcher) fenceWorker(r *records.Record) error {

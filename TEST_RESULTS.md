@@ -1,6 +1,13 @@
 # rex-board acceptance results
 
-**All 36 cases have passing evidence across the baseline and targeted retests.** This is cumulative coverage. The re-review below identified additional recovery risks, so the results do not establish merge readiness.
+**All 36 cases have passing evidence across the baseline and targeted retests.** This is cumulative coverage. The two lease recovery findings from re-review have since been fixed and retested.
+
+## Lease recovery retest
+
+- **Worker exit.** The live fx probe used DeepSeek V4.1 Flash with a 40-second lease and 10-second renewal interval. After two renewals, the worker acknowledged a mid-turn reply once and went idle. Terminating just that process left the wrapper shell open. The deadline stopped advancing and the old binding closed at expiry. Six seconds later the watcher obtained a new claim, opened a different tab in the same checkout and resumed the conversation. The replacement renewed successfully. The probe passed in 95.09 seconds.
+- **Restore race.** A stand-in Rex ran expiry while the worker's replacement window was opening. Only the new window received a close request. The binding stayed closed, without a reservation or pending prompt, and the worktree retained its uncommitted edits. Separate checks covered a deadline that elapsed before timer cleanup and a valid concurrent renewal.
+
+Formatting, build, vet, internal, CLI, local end-to-end and targeted race checks passed. The ordinary hosted smoke passed in 42.85 seconds. The workflow passed in 116.71 seconds with implementation and review branches at `76de0f0ef0a7729e7d9fec081d50e735405a0da3`. Both checkouts archived and the parent closed. All ten test channels had no live roots or remaining test grants. No smoke processes or temporary workspaces remained and Rex returned to two sessions.
 
 ## Remaining acceptance checks and re-review
 
@@ -16,7 +23,7 @@ Formatting, build, vet, internal tests, CLI tests, local end-to-end tests and ra
 
 Readback across the 103 synthetic channel paths found no live roots or remaining test grants. Board still lists empty channel names. Rex returned to its two original sessions, with no smoke processes or workspaces left.
 
-### Additional review findings
+### Original review findings before the lease fixes
 
 - A forced fx exit left a shell and an active tab. The watcher renewed the dead worker’s 60-second lease, advancing its deadline by 21 seconds after process exit. An open tab alone cannot establish that a worker is still present.
 - A restored worker can lose its lease between the pre-launch check and publication of the new tab. The expiry handler sees a closed record and clears the claim. The restore path can then mark the tab active without rechecking ownership. This is a code review finding, not a live reproduction.

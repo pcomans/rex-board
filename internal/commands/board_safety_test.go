@@ -35,7 +35,11 @@ func TestLeaseExpiryDuringBoardOutage(t *testing.T) {
 	// No watcher events or maintenance ticks are available during this call.
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	w.board.superviseLease(ctx, w.App, r)
+	process := &leaseProcess{window: r.Str("window_id")}
+	if !process.track(os.Getpid()) {
+		t.Fatal("cannot watch the test process")
+	}
+	w.board.superviseLease(ctx, w.App, r, process)
 	current, _ := records.Read(r.File)
 	if calls != 2 || s.called("window close") != 1 || holdsBoardSlot(current) || current.Str("status") != "closed" {
 		t.Fatalf("lease not fenced: calls=%d, Rex=%v", calls, s.calls)
@@ -305,5 +309,113 @@ func TestLegacyBindingCannotBeSilentlyReassigned(t *testing.T) {
 	}
 	if _, err := w.newBinding("existing"); err == nil {
 		t.Fatal("duplicated an unscoped record")
+	}
+}
+
+func TestWorkerLeaseExpiresDuringRestore(t *testing.T) {
+	s := &standIn{answers: map[string]string{"window close -s s-open w-open": ""}}
+	w, r := testBoardWatcher(t, s, 1)
+	defer w.board.Stop()
+	r.SetString("agent", "fx")
+	r.SetString("status", "closed")
+	r.SetString("board_running", "false")
+	if err := r.Write(); err != nil {
+		t.Fatal(err)
+	}
+	dir := r.Str("path")
+	if out, err := exec.Command("git", "-C", r.Str("repo"), "worktree", "add", "-q", "-b", r.Str("branch"), dir, "origin/main").CombinedOutput(); err != nil {
+		t.Fatalf("worktree: %v %s", err, out)
+	}
+	if err := os.WriteFile(dir+"/edits", []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	run := w.rex.Run
+	w.rex.Run = func(show bool, args ...string) ([]byte, bool) {
+		if args[0] == "new" {
+			// The timer still sees the old closed tab while Rex is opening.
+			if err := w.expireLease(r.File, r.Str("board_claim_actor"), r.Str("board_until")); err != nil {
+				t.Fatal(err)
+			}
+			return []byte(`{"session_id":"s-open","initial_windows":[{"window_id":"w-open"}]}`), true
+		}
+		return run(show, args...)
+	}
+	if err := w.restartManagedBinding(r); err == nil {
+		t.Fatal("published an expired worker")
+	}
+	current, ok := records.Read(r.File)
+	if !ok || current.Str("status") != "closed" || holdsBoardSlot(current) || current.Str("board_need_prompt") == "true" || current.Str("window_id") == "w-open" {
+		t.Fatal("stale restore resurrected the claim")
+	}
+	if s.called("window close -s s-open w-open") != 1 || s.called("kill") != 0 || s.called("send") != 0 {
+		t.Fatalf("wrong rollback: %v", s.calls)
+	}
+	if data, err := os.ReadFile(dir + "/edits"); err != nil || string(data) != "keep" {
+		t.Fatal("lost worktree edits")
+	}
+}
+
+func TestManagedTabPublicationDuringRenewal(t *testing.T) {
+	w, r := testBoardWatcher(t, &standIn{}, 1)
+	defer w.board.Stop()
+	r.SetString("status", "closed")
+	if err := r.Write(); err != nil {
+		t.Fatal(err)
+	}
+	const later = "2099-01-01T01:00:00Z"
+	if err := records.Update(r.File, func(cur *records.Record) { cur.SetString("board_until", later) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.publishManagedTab(r, "s-new", "w-new", true); err != nil {
+		t.Fatal(err)
+	}
+	cur, ok := records.Read(r.File)
+	if !ok || cur.Str("board_until") != later || cur.Str("window_id") != "w-new" || cur.Str("board_need_prompt") != "true" || cur.Str("board_reserved") != "true" || cur.Str("board_running") != "false" {
+		t.Fatal("renewal or resume reservation lost")
+	}
+}
+
+func TestLeaseProcessExitIsSticky(t *testing.T) {
+	// Exercise the kernel notification independently of any agent protocol.
+	cmd := exec.Command("sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cmd.ProcessState == nil {
+			cmd.Process.Kill()
+			cmd.Wait()
+		}
+	}()
+	w, r := testBoardWatcher(t, &standIn{}, 1)
+	defer w.board.Stop()
+	p := &leaseProcess{window: r.Str("window_id")}
+	defer p.close()
+	if !p.track(cmd.Process.Pid) || !w.leaseAgentPresent(r, p) {
+		t.Fatal("live process not tracked")
+	}
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	cmd.Wait()
+	for range 2 {
+		if w.leaseAgentPresent(r, p) {
+			t.Fatal("open tab kept dead process alive")
+		}
+	}
+}
+
+func TestExpiredLeadCannotPublishReplacementTab(t *testing.T) {
+	s := &standIn{answers: map[string]string{"window close -s sid wid": ""}}
+	w, r := testBoardWatcher(t, s, 1)
+	defer w.board.Stop()
+	r.SetString("board_role", "lead")
+	r.SetString("status", "closed")
+	r.SetString("board_until", "2000-01-01T00:00:00Z")
+	if err := r.Write(); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.publishManagedTab(r, "sid", "wid", false); err == nil || s.called("window close -s sid wid") != 1 || status(t, r) != "closed" {
+		t.Fatal("published a tab after the deadline but before timer cleanup")
 	}
 }

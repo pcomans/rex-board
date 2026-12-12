@@ -323,16 +323,22 @@ func (a *App) restore(args []string, freshPrompt string) Status {
 	if !ok {
 		return refuse("couldn't open a Rex tab")
 	}
-	err := records.Update(r.File, func(r *records.Record) {
-		r.SetString("status", "active")
-		r.SetNull("archived_at")
-		r.SetString("session_id", sid)
-		r.SetString("window_id", wid)
-		r.SetNull("board_block")
-		r.SetString("last_active", epoch.Now())
-	})
-	if err != nil {
-		return failure(err)
+	if r.Str("board_role") == "worker" {
+		if err := a.publishManagedTab(r, sid, wid, freshPrompt == ""); err != nil {
+			return failure(err)
+		}
+	} else {
+		err := records.Update(r.File, func(r *records.Record) {
+			r.SetString("status", "active")
+			r.SetNull("archived_at")
+			r.SetString("session_id", sid)
+			r.SetString("window_id", wid)
+			r.SetNull("board_block")
+			r.SetString("last_active", epoch.Now())
+		})
+		if err != nil {
+			return failure(err)
+		}
 	}
 	infof("Restored '%s' at %s", wsName, a.tilde(dir))
 	if len(a.agentEnv) == 0 {
