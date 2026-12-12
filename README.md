@@ -6,6 +6,8 @@ Each configured Lead channel gets its own Rex session, labeled `control / <chann
 
 Board is authoritative. Local records contain only thread/task bindings, Rex IDs, worktree paths, agent resume information and event checkpoints.
 
+See the [rex-board agent skill](skills/rex-board/SKILL.md) for channel selection, task ownership and troubleshooting.
+
 ## How it behaves
 
 - **Conversation-first intake:** a person can ask a question without queuing coding work. Later replies return to the same Lead session.

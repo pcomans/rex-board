@@ -1,0 +1,4 @@
+interface:
+  display_name: "Rex Board"
+  short_description: "Coordinate Rex workers and diagnose Board handoffs"
+  default_prompt: "Use $rex-board to trace this Board task and identify who owns the next action."
