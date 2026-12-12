@@ -631,3 +631,57 @@ func TestFailedResumeStartsFreshInRetainedCheckout(t *testing.T) {
 		t.Fatalf("lost worktree edits: %q, %v", data, err)
 	}
 }
+
+func TestLeadVerificationOnStartAndWake(t *testing.T) {
+	r := records.New("unused")
+	r.SetString("board_thread", "parent")
+	r.SetString("board_role", "lead")
+	if strings.Contains(boardWakePrompt(r), integrationCheck) {
+		t.Fatal("ordinary discussion received integration instructions")
+	}
+	r.SetString("board_task_state", "claimed")
+	r.SetString("board_claim_actor", "owner+lead-1")
+	for _, prompt := range []string{leadPrompt(board.Config{}, "parent", ""), leadPrompt(board.Config{}, "parent", "parent"), boardWakePrompt(r)} {
+		if !strings.Contains(prompt, "Leave the parent open") || !strings.Contains(prompt, "Only after all checks pass") {
+			t.Fatal("missing failure or success condition for parent completion")
+		}
+	}
+	r.SetString("board_role", "worker")
+	if strings.Contains(boardWakePrompt(r), integrationCheck) {
+		t.Fatal("worker received parent completion instructions")
+	}
+}
+
+func TestOwnedNoticeAtCapacityAfterArchivedRecord(t *testing.T) {
+	w, worker := testBoardWatcher(t, &standIn{}, 1)
+	worker.SetString("board_running", "false")
+	worker.SetString("board_pending_notice", "true")
+	if err := worker.Write(); err != nil {
+		t.Fatal(err)
+	}
+	// The archived workspace sorts before the idle claim holder.
+	prior := records.New(w.stateFile(worker.Str("repo"), "archived"))
+	prior.SetString("board_identity", worker.Str("board_identity"))
+	prior.SetString("board_channel", "work")
+	prior.SetString("board_thread", "msg_prior")
+	prior.SetString("board_task_state", "completed")
+	prior.SetString("board_role", "worker")
+	prior.SetString("status", "archived")
+	if err := prior.Write(); err != nil {
+		t.Fatal(err)
+	}
+
+	reads := 0
+	w.board.client.Run = func(_ context.Context, args ...string) ([]byte, error) {
+		if len(args) < 2 || args[0] != "read" || args[1] != worker.Str("board_task_id") {
+			t.Fatalf("unexpected dispatch at capacity: %v", args)
+		}
+		reads++
+		return nil, context.DeadlineExceeded
+	}
+	w.processNextBoardTasks()
+	current, ok := records.Read(worker.File)
+	if reads != 1 || !ok || current.Str("board_pending_notice") != "true" {
+		t.Fatal("must check ownership even at capacity and retain notice on read failure")
+	}
+}

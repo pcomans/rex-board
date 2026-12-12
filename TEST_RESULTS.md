@@ -1,10 +1,29 @@
 # rex-board acceptance results
 
-**33 of 36 cases have passing evidence across the baseline and targeted retests.** Full acceptance is still open. T18 needs a live response to inadequate review evidence. T22 needs a reply during a real worker turn and an unexpected exit. T29 needs a Board web view restricted to the synthetic threads.
+**All 36 cases have passing evidence across the baseline and targeted retests.** This is cumulative coverage. The re-review below identified additional recovery risks, so the results do not establish merge readiness.
+
+## Remaining acceptance checks and re-review
+
+These targeted checks started at `c51eec9` and used isolated temporary Go overlays, real Rex, fx with DeepSeek V4.1 Flash at low effort, private Board channels and the local Board web app. The initial T22 probe inherited Claude Haiku and stopped with a wakeup visible in the input. It was interrupted and cleaned up. Only the fx runs count toward the live results below.
+
+| Case | Result | Observed behavior |
+| --- | --- | --- |
+| T18 | Pass on retest | A completed review supplied only “ok”. The initial Lead rejected the proof in prose but completed the parent anyway. With the revised instructions it identified the missing commit, test command and outcome, reported them in the parent thread and ended its turn with the parent still claimed. This is agent behavior. Board has no independent evidence validator. |
+| T22 | Pass on retest | Posted a distinct reply after the worker posted its plan and before its first turn ended. The next turn read the same thread and acknowledged it once. Idle and forced process exit left the task claimed. The repeat waited 28 seconds after exit. A separate regression test reproduced and fixed a queued notice being skipped at full capacity when an archived record sorted first. |
+| T29 | Pass | Sampled the private Lead and worker pages with Playwright during the live workflow. Compared dependency IDs, task states and ordering with CLI reads, Rex window labels and binding records. Planning preceded waiting, implementation preceded review and both children completed before parent integration. The claim marker survived worker idle. Labels converged after event delivery. Both workers archived and the single parent closed. |
+
+Formatting, build, vet, internal tests, CLI tests, local end-to-end tests and race checks for Board and commands passed. An earlier ordinary run stopped when fx tried an unsupported profile flag. The permission rules stayed unchanged. On the final build, the ordinary hosted smoke passed in 64.10 seconds and the workflow passed in 146.19 seconds. The reviewer and implementer had separate branches at `9f5273eed756badc3c730f3712b959b1f5b8aae1`.
+
+Readback across the 103 synthetic channel paths found no live roots or remaining test grants. Board still lists empty channel names. Rex returned to its two original sessions, with no smoke processes or workspaces left.
+
+### Additional review findings
+
+- A forced fx exit left a shell and an active tab. The watcher renewed the dead worker’s 60-second lease, advancing its deadline by 21 seconds after process exit. An open tab alone cannot establish that a worker is still present.
+- A restored worker can lose its lease between the pre-launch check and publication of the new tab. The expiry handler sees a closed record and clears the claim. The restore path can then mark the tab active without rechecking ownership. This is a code review finding, not a live reproduction.
 
 ## Review follow-up
 
-The [review checks](TEST_PLAN.md#review-regression-checks) supplement the original run. This was a targeted retest. T18, T22 and T29 still need the live evidence described above.
+The [review checks](TEST_PLAN.md#review-regression-checks) supplement the original run. This was a targeted retest. The three remaining live checks were subsequently run as described above.
 
 - Formatting, build, vet, internal, CLI and local end-to-end checks passed. An isolated watcher retired its old listener on invalid reload, loaded a valid replacement in the same process and exited when background work was disabled.
 - Using real fx with DeepSeek V4.1 Flash, `TestBoardSmoke` passed in 45.15 seconds. The first workflow run completed both children and closed the parent, then failed because the test expected a closed Lead to retain its claim. The test now compares the active local claim with Board and checks that closure clears it.
@@ -108,7 +127,7 @@ Each ID maps to the steps and expected outcomes in the plan. A failed assertion 
 
 The first supplemental run stopped before the handoff when fx proposed an unsupported profile flag. The next two attempts exposed a test-harness mismatch. Board stored the full handle in the message as `@[actor]`. The driver compared it to the original spelling and denied the send. The final probe accepted only the exact original handle or the exact actor returned for that test profile by `whoami`, still checking the thread ID, raw trace and permission dialog. TestLiveMention then passed in 47.49 seconds. These adjustments affected only the temporary probe.
 
-Three cases need more evidence before full acceptance.
+The baseline left three checks for the later targeted run.
 
 - **T18** Give the Lead a completed review with missing proof and observe whether it requests evidence or schedules a follow-up before it closes the parent.
 - **T22** Send a reply during a real worker turn, check delivery exactly once, then interrupt the agent and verify that exit alone cannot settle the task.
