@@ -101,6 +101,16 @@ func (b smokeBoard) cleanupTestChannels(t *testing.T, ctx context.Context, chann
 	}
 }
 
+// Only this disposable repo has a permission driver that checks one literal
+// command at a time. Agents need this before their first Board read.
+func stageSmokeInstructions(ctx context.Context, repo string) error {
+	const instructions = "This private test channel starts empty. Read only your thread and its requested children. Channel listings are disabled. The test runner approves one literal command at a time. Run vercel board read ID --json on the exact thread ID first. Use your inherited BOARD_PROFILE and reply to your exact root ID, including the suffix. No pipes, redirection, variables or command chaining. Keep each reply on one line."
+	if err := os.WriteFile(filepath.Join(repo, "AGENTS.md"), []byte(instructions+"\n"), 0644); err != nil {
+		return err
+	}
+	return gitSmoke(ctx, repo, "add", "AGENTS.md")
+}
+
 func gitSmoke(ctx context.Context, repo string, args ...string) error {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", repo}, args...)...)
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -177,10 +187,7 @@ func TestBoardSmoke(t *testing.T) {
 			fail("git init: %v\n%s", err, out)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("live smoke\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := gitSmoke(ctx, repo, "-c", "user.name=Smoke", "-c", "user.email=smoke@example.invalid", "add", "README.md"); err != nil {
+	if err := stageSmokeInstructions(ctx, repo); err != nil {
 		t.Fatal(err)
 	}
 	if err := gitSmoke(ctx, repo, "-c", "user.name=Smoke", "-c", "user.email=smoke@example.invalid", "commit", "-q", "-m", "initial"); err != nil {

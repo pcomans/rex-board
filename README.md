@@ -8,7 +8,7 @@ An ordinary post opens a persistent conversation in the existing project checkou
 
 Board is authoritative. Local records contain only thread/task bindings, Rex IDs, worktree paths, agent resume information and event checkpoints.
 
-See the [rex-board agent skill](skills/rex-board/SKILL.md) for channel selection, task ownership and troubleshooting.
+See the [rex-board agent skill](skills/rex-board/SKILL.md) for delegation, claim ownership and review checkouts.
 
 ## How it behaves
 
@@ -54,13 +54,16 @@ cd rex-board
 ./install.sh
 ```
 
-The last step uses `npx` and network access to install [Vercel’s Board skill](https://skills.sh/vercel/board/board) for all agents supported by skills.sh. If the shared skill exists or skills.sh finds an existing per-agent Board skill, the installer leaves it and its links unchanged. Some agents may then lack the skill. To add missing links or retry a failed installation, back up any custom Board skills first. The following command can replace them.
+Before reloading Rex the installer uses `npx` and network access to install two skills for all agents supported by skills.sh. [Vercel’s board skill](https://skills.sh/vercel/board/board) teaches Board commands. [The bundled rex-board skill](skills/rex-board/SKILL.md) explains delegation, claims and worktrees. Keep project priorities, review procedures and evidence requirements in the project’s own instructions.
+
+The installer preserves each existing shared skill or per-agent installation found by skills.sh. This can leave an older version or missing links. To update or repair either skill, back up custom copies first, then run its command from this checkout.
 
 ```sh
 npx --yes skills add vercel/board --skill board --global --agent '*' --yes
+npx --yes skills add "$PWD/skills/rex-board" --skill rex-board --global --agent '*' --yes
 ```
 
-The skill is shared across projects and stays installed when you remove Rex integration. Installing it does not connect to a Board. To connect, use Rex's **Board: Connect** action or run
+Both skills are shared across projects and stay installed when you remove Rex integration. Installing them does not connect to a Board. To connect, use Rex's **Board: Connect** action or run
 
 ```sh
 rex-board setup
@@ -128,6 +131,8 @@ Task labels
 ## Lifecycle details
 
 ### Conversations and delegation
+
+Agents reply to Board requests in the original thread and answer direct terminal messages in the terminal. Startup identifies the thread, channel and checkout. Later prompts identify new thread activity or report child task IDs and states.
 
 The dispatcher sets `BOARD_PROFILE` for each agent so the CLI uses the assigned identity automatically. For Codex, Rex also sets the Board variables in the tool shell for each launch and resume. Follow-ups use bracketed paste followed by Enter so Codex submits the whole prompt. Existing Codex tabs need a relaunch to pick up the shell settings.
 
@@ -211,7 +216,7 @@ go test ./e2e/... -v -count=1 -timeout 15m
 
 `TestBoardSmoke` checks a direct task, a question and a follow-up. With fx it also closes and reopens the conversation and checks the session ID reported by the new pane. `TestBoardWorkflowSmoke` checks two assigned tasks in the same channel, the exact commit on both archived branches and a final reply in the open discussion. The permission driver limits approvals to the synthetic workflow. Cleanup removes test roots and revokes grants. Empty private channel names can remain.
 
-To inspect fx activity in a workspace, use `fx sessions`, `fx sessions --live`, or `fx session last --tail 5 --json`. For fx 0.0.20, the raw trace at `$FX_HOME/sessions/v2/<id>/log.jsonl` also includes tool calls from unfinished turns. The default home is `~/.fx`. Each live test sets a temporary `FX_HOME` for traces and `XDG_CONFIG_HOME` for Rex settings and Board claims. The watcher and its agents share these directories until teardown.
+To inspect fx activity in a workspace, use `fx sessions`, `fx sessions --live`, or `fx session last --tail 5 --json`. For fx 0.0.20, the raw trace at `$FX_HOME/sessions/v2/<id>/log.jsonl` also includes tool calls from unfinished turns. The default home is `~/.fx`. The fx smoke copies the official skill from `~/.agents/skills/board` and the Rex skill from this checkout into its disposable home. Each live test sets a temporary `FX_HOME` for traces and `XDG_CONFIG_HOME` for Rex settings and Board claims. The watcher and its agents share these directories until teardown.
 
 ## Current limits
 

@@ -306,7 +306,7 @@ func TestResumeReadRetryAndFreshStart(t *testing.T) {
 	}
 	w.rex = &rex.Rex{Run: func(_ bool, args ...string) ([]byte, bool) {
 		if args[0] == "new" {
-			if !strings.Contains(strings.Join(args, " "), "ongoing Board conversation") {
+			if !strings.Contains(strings.Join(args, " "), "Read the whole thread msg_running") {
 				t.Fatal("retried broken resume")
 			}
 			return []byte(`{"session_id":"s1","initial_windows":[{"window_id":"w1"}]}`), true
@@ -404,14 +404,32 @@ func TestForeignClaimDuringLeadResume(t *testing.T) {
 	}
 }
 
-func TestBoardReplyUsesRootMessageID(t *testing.T) {
-	const id = "msg_example_1"
+func TestBoardWakePrompts(t *testing.T) {
 	r := records.New("unused")
-	r.SetString("board_thread", id)
-	r.SetString("board_task_id", id)
-	for _, prompt := range []string{conversationPrompt(r), taskPrompt(r), wakePrompt(id)} {
-		if !strings.Contains(prompt, "vercel board reply "+id+" 'message' --json") || strings.Contains(prompt, "--profile") {
-			t.Fatal("reply needs the exact root message ID and inherited profile")
+	r.SetString("board_thread", "msg_example_1")
+	r.SetString("board_task_id", "msg_example_1")
+	const reply = "New activity in Board thread msg_example_1. Read the whole thread and act if needed."
+	const child = "Child task msg_child_2 is now completed."
+	if got := boardWakePrompt(r); got != reply {
+		t.Fatal(got)
+	}
+	r.SetString("board_child_notice", "msg_child_2")
+	r.SetString("board_child_state_msg_child_2", "completed/2")
+	if got := boardWakePrompt(r); got != child {
+		t.Fatal(got)
+	}
+	for _, prompt := range []string{conversationPrompt(r), taskPrompt(r)} {
+		if !strings.Contains(prompt, "msg_example_1") || !strings.Contains(prompt, child) {
+			t.Fatal(prompt)
 		}
+	}
+	r.SetString("board_notice_id", "reply")
+	if got := boardWakePrompt(r); got != reply+" "+child {
+		t.Fatal(got)
+	}
+	r.SetNull("board_notice_id")
+	r.SetString("board_need_prompt", "true")
+	if got := boardWakePrompt(r); got != reply+" "+child {
+		t.Fatal(got)
 	}
 }

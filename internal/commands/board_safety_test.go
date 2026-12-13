@@ -207,7 +207,7 @@ func TestSameProfileDifferentActorAndQueuedBlockers(t *testing.T) {
 	current, _ := records.Read(r.File)
 	prompt := boardWakePrompt(current)
 	for _, id := range []string{"one", "two"} {
-		if strings.Count(prompt, "read "+id+" --json") != 1 {
+		if strings.Count(prompt, "Child task "+id+" is now blocked.") != 1 {
 			t.Fatal("lost or duplicated blocker", id)
 		}
 	}

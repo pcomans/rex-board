@@ -11,7 +11,7 @@ import (
 	"github.com/pcomans/rex-board/internal/rex"
 )
 
-// A wake always asks for the whole thread, so one delivery can consume
+// A reply wake asks for the whole thread, so one delivery can consume
 // several accumulated notices. Keep the last reply ID across checkpoint
 // replay, even after Rex acknowledges the send.
 func consumeNotices(r *records.Record) {

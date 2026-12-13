@@ -309,6 +309,20 @@ func smokeAgent(t *testing.T, root, parent, work string) string {
 	switch os.Getenv("REX_BOARD_SMOKE_AGENT") {
 	case "", "fx":
 		name = "fx"
+		// Mirror the two installed skills in the isolated fx home. Use the
+		// candidate Rex guide even when the installed copy is older.
+		home, err := os.UserHomeDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, src := range map[string]string{
+			"board":     filepath.Join(home, ".agents", "skills", "board"),
+			"rex-board": filepath.Join("..", "skills", "rex-board"),
+		} {
+			if err := os.CopyFS(filepath.Join(root, "fx", "skills", name), os.DirFS(src)); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if model == "" {
 			model = "deepseek/deepseek-v4.1-flash"
 		}

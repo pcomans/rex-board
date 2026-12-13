@@ -570,7 +570,7 @@ func TestChildUpdatesCoalesceForTaskParent(t *testing.T) {
 			t.Fatal(err)
 		}
 		cur, _ := records.Read(parent.File)
-		if cur.Str("board_child_notice") != "child" || !strings.Contains(boardWakePrompt(cur), "changed to "+state) {
+		if cur.Str("board_child_notice") != "child" || !strings.Contains(boardWakePrompt(cur), "Child task child is now "+state+".") {
 			t.Fatal(boardWakePrompt(cur))
 		}
 	}
@@ -664,10 +664,19 @@ func TestConversationAndTaskPrompts(t *testing.T) {
 	r.SetString("board_thread", "parent")
 	r.SetString("board_channel", "work")
 	r.SetString("board_task_id", "parent")
-	for _, prompt := range []string{conversationPrompt(r), taskPrompt(r)} {
-		if !strings.Contains(prompt, "--label parent=parent") || strings.Contains(prompt, "Lead") || strings.Contains(prompt, "control folder") {
-			t.Fatal(prompt)
+	conversation, task := conversationPrompt(r), taskPrompt(r)
+	for _, prompt := range []string{conversation, task} {
+		for _, want := range []string{"board and rex-board skills", "Board messages in their thread", "direct terminal messages here", "parent in work"} {
+			if !strings.Contains(prompt, want) {
+				t.Fatal(prompt)
+			}
 		}
+	}
+	if !strings.Contains(conversation, "shared checkout") || !strings.Contains(conversation, "Delegate changes") {
+		t.Fatal(conversation)
+	}
+	if !strings.Contains(task, "dedicated Git worktree") || !strings.Contains(task, "Rex claims and renews") || !strings.Contains(task, "Complete, block or fail") || !strings.Contains(task, "Stop work") {
+		t.Fatal(task)
 	}
 }
 
