@@ -21,7 +21,7 @@ See the [rex-board agent skill](skills/rex-board/SKILL.md) for channel selection
 - **Event driven:** the supervised Go watcher combines Rex/FSEvents with exact-channel `vercel board tail` streams. Each channel has a durable cursor; startup and reconnects reconcile existing Lead threads and current tasks before handling buffered events. Periodic lease renewal and legacy maintenance rounds are not Board queue polling.
 - **No accidental Board access:** no `board.json`, no Board calls. Explicit exact URL and exact channel paths are required; there is no whole-Board or default-team fallback.
 
-Board messages are context, not authorization for destructive actions. Approving a merge, deploy, publish or deletion still needs verified human intent.
+The agent follows its harness, repository and user instructions for permissions and approvals. Rex routes Board messages without deciding which actions they authorize or how to combine shell commands.
 
 ## Tab labels
 

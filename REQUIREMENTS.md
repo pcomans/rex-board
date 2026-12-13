@@ -260,7 +260,7 @@ For an owner decision, after the person answers:
 
 A worker question is not a new shadow queue, a duplicate parent, or an invite to continue editing after blocking. A direct task with no responsible parent remains owned by its Board owner; rex-board does not invent an unsolicited Lead actor for it.
 
-Board text and replies are work context, never permission to deploy, merge, publish, run arbitrary unrelated commands, or perform another irreversible action. Approval and identity verification remain mandatory where appropriate.
+Rex must leave action authorization and shell command composition to the agent, its harness, repository and user instructions. Shared prompts must neither grant nor deny permission based on the message channel.
 
 ## 11. Agent support and conversation behavior
 
