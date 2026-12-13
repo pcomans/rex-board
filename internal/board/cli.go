@@ -92,11 +92,19 @@ func (c *Client) Cursor(ctx context.Context, channel string) (string, error) {
 
 // Tasks lists one configured channel, following Board's cursor pagination.
 func (c *Client) Tasks(ctx context.Context, channel string) ([]TaskView, error) {
+	return c.tasks(ctx, channel, "all")
+}
+
+func (c *Client) ReadyTasks(ctx context.Context, channel string) ([]TaskView, error) {
+	return c.tasks(ctx, channel, "ready")
+}
+
+func (c *Client) tasks(ctx context.Context, channel, state string) ([]TaskView, error) {
 	var all []TaskView
 	after := ""
 	seen := map[string]bool{}
 	for {
-		args := []string{"tasks", channel, "--state", "all", "--json", "--limit", "50"}
+		args := []string{"tasks", channel, "--state", state, "--json", "--limit", "50"}
 		if after != "" {
 			args = append(args, "--after", after)
 		}

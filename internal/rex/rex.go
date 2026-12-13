@@ -464,3 +464,24 @@ func Compact(v any) string {
 	_ = enc.Encode(v)
 	return strings.TrimRight(b.String(), "\n")
 }
+
+// ResumeCommand reads only the requested pane. A report may contain
+// sensitive arguments. Never log it or use it as a command to execute.
+func (r *Rex) ResumeCommand(sid, bid, dir string) []string {
+	var v struct {
+		Records []struct {
+			Command []string
+			Cwd     string
+		}
+	}
+	var ok bool
+	if r.sock != nil {
+		ok = r.block(sid, bid, "program_resume_records", &v)
+	} else {
+		ok = r.call(&v, false, "block", "call", "-s", sid, "-b", bid, "program_resume_records", "{}")
+	}
+	if ok && len(v.Records) == 1 && v.Records[0].Cwd == dir {
+		return v.Records[0].Command
+	}
+	return nil
+}

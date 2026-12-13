@@ -10,10 +10,10 @@ import (
 )
 
 func (w *watcher) verifyDelivery(r *records.Record) error {
-	if r.Str("board_role") == "worker" && !w.boundCheckout(r) {
+	if isTask(r) && !w.boundCheckout(r) {
 		return fmt.Errorf("cannot verify worker checkout")
 	}
-	if (r.Str("board_role") == "worker" || r.Str("board_claim_actor") != "") && !validWorkerLease(r) {
+	if (isTask(r) || r.Str("board_claim_actor") != "") && !validWorkerLease(r) {
 		return fmt.Errorf("lease no longer active")
 	}
 	return nil
@@ -39,6 +39,9 @@ func (w *watcher) boardAgentStatus(sid, bid string, r *records.Record, s rex.Sta
 		if !known || name == "" || name != r.Str("agent") {
 			return
 		}
+	}
+	if !r.Has("board_session") && (r.Str("board_block") == "" || s.State == "done") {
+		w.captureSession(r, bid)
 	}
 	needPrompt := r.Str("board_need_prompt") == "true"
 	if s.State == "idle" && needPrompt {
@@ -106,6 +109,9 @@ func (w *watcher) applyBoardStatus(r *records.Record, bid string, s rex.Status) 
 		cur.SetString("board_status_at", s.UpdatedAt)
 		cur.SetString("board_reserved", "false")
 		cur.SetString("board_running", fmt.Sprint(s.State == "working"))
+		if s.State == "done" || s.State == "working" {
+			cur.SetString("board_yielded", fmt.Sprint(s.State == "done"))
+		}
 		applied = true
 	})
 	if err != nil {
@@ -115,7 +121,7 @@ func (w *watcher) applyBoardStatus(r *records.Record, bid string, s rex.Status) 
 }
 
 // processNextBoardTasks fills newly available execution capacity from current
-// Board state and from durable pending Lead bindings created by earlier root
+// Board state and from durable pending conversation bindings created by earlier root
 // events. It does not persist a shadow queue.
 func (w *watcher) processNextBoardTasks() {
 	if w.board == nil {
@@ -123,6 +129,10 @@ func (w *watcher) processNextBoardTasks() {
 	}
 	for _, r := range w.workspaces() {
 		if !w.board.routed(r) {
+			continue
+		}
+		if !isTask(r) && r.Str("board_task_state") != "" && r.Str("status") == "active" && !holdsBoardSlot(r) {
+			w.board.retryTask(r.Str("board_channel"), r.Str("board_thread"))
 			continue
 		}
 		if r.Str("board_pending_notice") == "true" && r.Str("status") != "archived" && r.Str("status") != "deleted" {
@@ -134,10 +144,10 @@ func (w *watcher) processNextBoardTasks() {
 		if r.Str("board_running") == "true" || r.Str("board_reserved") == "true" {
 			continue
 		}
-		// openLead checks capacity for a new turn. Keep scanning even at
+		// dispatchConversation checks capacity for a new turn. Keep scanning even at
 		// capacity, since a later notice can use its owner's existing slot.
-		if r.Str("status") == "pending" && r.Str("board_role") == "lead" {
-			if err := w.dispatchLead(r); err != nil {
+		if r.Str("status") == "pending" && !isTask(r) {
+			if err := w.dispatchConversation(r); err != nil {
 				w.logf("%s: %v", r.Str("name"), err)
 			}
 		}
@@ -146,7 +156,7 @@ func (w *watcher) processNextBoardTasks() {
 		if w.turnSlotsUsed() >= w.board.config.MaxActive {
 			return
 		}
-		tasks, err := w.board.client.Tasks(w.board.ctx, route.Channel)
+		tasks, err := w.board.client.ReadyTasks(w.board.ctx, route.Channel)
 		if err != nil {
 			w.logf("Board tasks %s: %v", route.Channel, err)
 			continue

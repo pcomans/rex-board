@@ -289,11 +289,11 @@ func (a *App) restoreWorkspace(r *records.Record, freshPrompt string) Status {
 	}
 	// Agents keep sessions per folder, and the worktree is back at the same path.
 	name := r.Str("agent")
-	if name == "" && r.Str("board_role") != "worker" {
+	if name == "" && !isTask(r) {
 		name = "Claude Code"
 	}
 	agent := a.agent(name)
-	command := agents.Words(agent.ResumeCommand(""))
+	command := agents.Words(agent.ResumeCommand(r.Str("board_session")))
 	if freshPrompt != "" {
 		command = agents.Words(agent.Start)
 		if len(command) == 0 {
@@ -301,7 +301,7 @@ func (a *App) restoreWorkspace(r *records.Record, freshPrompt string) Status {
 		}
 		command = append(command, freshPrompt)
 	}
-	if r.Str("board_role") == "worker" && !validManagedCommand(command) {
+	if isTask(r) && !validManagedCommand(command) {
 		return refuse("no usable agent command for %s", name)
 	}
 	if status == "closed" && isDir(dir) {
@@ -321,12 +321,12 @@ func (a *App) restoreWorkspace(r *records.Record, freshPrompt string) Status {
 		}
 		a.startSpare(repo)
 	}
-	if r.Str("board_role") == "worker" && (!a.boundCheckout(r) || a.verifyWorkerLaunch(r) != nil) {
+	if isTask(r) && (!a.boundCheckout(r) || a.verifyWorkerLaunch(r) != nil) {
 		return refuse("cannot verify the retained checkout or worker lease")
 	}
 	var sid, wid string
 	var ok bool
-	if r.Str("board_role") == "worker" {
+	if isTask(r) {
 		sid, wid, ok = a.openManagedWindow(r, repo, a.repoLabel(repo), r.Or("display", "name"), dir, command)
 	} else {
 		sid, wid, ok = a.openWorkspace(repo, r.Or("display", "name"), dir, command)
@@ -334,7 +334,7 @@ func (a *App) restoreWorkspace(r *records.Record, freshPrompt string) Status {
 	if !ok {
 		return refuse("couldn't open a Rex tab")
 	}
-	if r.Str("board_role") == "worker" {
+	if isTask(r) {
 		if err := a.publishManagedTab(r, sid, wid, freshPrompt == ""); err != nil {
 			return failure(err)
 		}
@@ -352,7 +352,7 @@ func (a *App) restoreWorkspace(r *records.Record, freshPrompt string) Status {
 		}
 	}
 	infof("Restored '%s' at %s", wsName, a.tilde(dir))
-	if r.Str("board_role") != "worker" {
+	if !isTask(r) {
 		a.selectSession(sid, wid, wsName)
 	}
 	return Status{}

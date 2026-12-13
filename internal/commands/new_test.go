@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"strings"
@@ -62,7 +63,19 @@ func TestBoardSourceBranchSuppliesImplementationCommit(t *testing.T) {
 		}
 		return []byte(`{"sessions":[]}`), true
 	}}
-	r := records.New(boardStateFile(a.state, "review"))
+	a.board.config.Routes = []board.Route{{Channel: "work"}}
+	a.board.client.Run = func(_ context.Context, args ...string) ([]byte, error) {
+		return []byte(`{"id":"review","channel":"work","task":{"state":"claimed","owner":"local","for":"local+rex/review","epoch":1,"claim":{"actor":"local+rex/review","until":"2099-01-01T00:00:00Z"}}}`), nil
+	}
+	r := records.New(a.newWatcher().bindingFile("review"))
+	r.SetString("board_thread", "review")
+	r.SetString("board_channel", "work")
+	r.SetString("board_identity", a.board.identity)
+	r.SetString("board_profile", "rex/review")
+	r.SetString("board_task_state", "claimed")
+	r.SetString("board_claim_actor", "local+rex/review")
+	r.SetInt("board_claim_epoch", 1)
+	r.SetString("board_until", "2099-01-01T00:00:00Z")
 	r.SetString("status", "pending")
 	r.SetString("board_task_id", "review")
 	r.SetString("board_source_branch", "implement-change")

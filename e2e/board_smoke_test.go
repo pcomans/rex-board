@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/pcomans/rex-board/internal/rex"
 )
 
 type smokeBoard struct {
@@ -309,8 +311,8 @@ func TestBoardSmoke(t *testing.T) {
 		fail("live Rex tab never rendered the claimed Board icon")
 	}
 
-	// Ordinary intake conversation: real Lead answer, no task promotion or
-	// coding worktree. The durable Lead/control tab stays for follow-up.
+	// Ordinary intake conversation: real conversation answer, no task promotion or
+	// coding worktree. The durable conversation tab stays for follow-up.
 	posted, err := b.run(ctx, "post", b.channel,
 		"Synthetic ordinary question: reply in this thread with exactly 'intake ok'. Do not make this a task and create no coding work.",
 		"--as", "rex-board-smoke")
@@ -326,11 +328,32 @@ func TestBoardSmoke(t *testing.T) {
 		fail("can't parse ordinary thread: %s", posted)
 	}
 	conversationID = post.Message.ID
-	var lead smokeBinding
-	for _, answer := range []string{"intake ok", "follow-up ok"} {
-		if lead.Thread != "" {
+	var conversation smokeBinding
+	answers := []string{"intake ok", "follow-up ok"}
+	if agentName == "fx" {
+		if task.Conversation == "" {
+			fail("no exact fx session captured for task")
+		}
+		answers = append(answers, "resume ok")
+	}
+	for _, answer := range answers {
+		reopen := answer == "resume ok"
+		if reopen {
+			for conversation.Running == "true" && ctx.Err() == nil {
+				time.Sleep(200 * time.Millisecond)
+				conversation = waitForBinding(ctx, root, conversationID, "active")
+			}
+			if conversation.Conversation == "" || conversation.Conversation == task.Conversation || conversation.WindowID == "" {
+				fail("no exact session for ordinary conversation")
+			}
+			closeSmokeWindow(t, conversation)
+			if closed := waitForBinding(ctx, root, conversationID, "closed"); closed.Conversation != conversation.Conversation {
+				fail("closed conversation lost session identity")
+			}
+		}
+		if conversation.Thread != "" {
 			// The permission driver only authorizes replies to this exact root.
-			followUp := "Please reply to the original thread root " + conversationID + " with exactly 'follow-up ok'. This is still an ordinary question."
+			followUp := "Please reply to the original thread root " + conversationID + " with exactly '" + answer + "'. This is still an ordinary question."
 			if _, err := b.run(ctx, "reply", conversationID, followUp, "--as", "rex-board-smoke"); err != nil {
 				fail("follow-up: %v", err)
 			}
@@ -357,16 +380,25 @@ func TestBoardSmoke(t *testing.T) {
 			time.Sleep(time.Second)
 		}
 		current := waitForBinding(ctx, root, conversationID, "active")
-		if current.Role != "lead" || current.TaskID != "" || current.Branch != "" || len(smokeBindings(root)) != 2 {
+		if current.Path != repo || current.TaskID != "" || current.Branch != "" || len(smokeBindings(root)) != 2 {
 			fail("unexpected ordinary binding: %+v", current)
 		}
 		out, err := exec.CommandContext(ctx, "rex", "window", "ls", "-s", current.SessionID, "--json").Output()
-		if err != nil || !strings.Contains(string(out), "● "+current.Name) || !strings.Contains(string(out), "control / "+b.channel) {
-			fail("missing Lead tab: %v %s", err, out)
+		if err != nil || !strings.Contains(string(out), "● "+current.Name) || strings.Contains(string(out), "control / ") {
+			fail("missing conversation tab: %v %s", err, out)
 		}
-		if lead.Thread != "" && (lead.WindowID != current.WindowID || lead.SessionID != current.SessionID || lead.Path != current.Path) {
-			fail("ordinary Lead changed on follow-up")
+		if reopen && (conversation.WindowID == current.WindowID || conversation.Conversation != current.Conversation) {
+			fail("did not reopen exact session")
 		}
-		lead = current
+		if reopen {
+			args := rex.New(true).ResumeCommand(current.SessionID, current.Block, current.Path)
+			if len(args) != 3 || filepath.Base(args[2]) != conversation.Conversation {
+				fail("reopened agent did not report the saved session")
+			}
+		}
+		if !reopen && conversation.Thread != "" && (conversation.WindowID != current.WindowID || conversation.SessionID != current.SessionID || conversation.Path != current.Path) {
+			fail("ordinary conversation changed on follow-up")
+		}
+		conversation = current
 	}
 }

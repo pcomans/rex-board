@@ -28,10 +28,9 @@ func testBoardWatcher(t *testing.T, s *standIn, max int) (*watcher, *records.Rec
 	running.SetString("board_channel", "work")
 	running.SetString("board_thread", "msg_running")
 	running.SetString("board_task_id", "msg_running")
-	running.SetString("board_role", "worker")
-	running.SetString("board_profile", "worker-1")
+	running.SetString("board_profile", "rex/one")
 	running.SetString("board_task_state", "claimed")
-	running.SetString("board_claim_actor", "claim-before-test")
+	running.SetString("board_claim_actor", "local+rex/one")
 	running.SetInt("board_claim_epoch", 1)
 	running.SetString("board_until", "2099-01-01T00:00:00Z")
 	running.SetString("board_running", "true")
@@ -46,7 +45,7 @@ func testBoardWatcher(t *testing.T, s *standIn, max int) (*watcher, *records.Rec
 			return []byte(`{"actor":"local+rex/new"}`), nil
 		}
 		if len(args) >= 2 && args[0] == "read" && args[1] == "msg_running" {
-			return []byte(`{"message":{"id":"msg_running","channel":"work","task":{"state":"claimed","epoch":1,"claim":{"actor":"claim-before-test","until":"2099-01-01T00:00:00Z"}}}}`), nil
+			return []byte(`{"message":{"id":"msg_running","channel":"work","task":{"state":"claimed","owner":"local","for":"local+rex/one","epoch":1,"claim":{"actor":"local+rex/one","until":"2099-01-01T00:00:00Z"}}}}`), nil
 		}
 		if len(args) >= 2 && args[0] == "tasks" && args[1] == "work" {
 			return []byte(`{"tasks":[],"cursor":"done"}`), nil
@@ -110,7 +109,7 @@ func TestPostedReplyUsesRootAndSkipsItsOwnAgent(t *testing.T) {
 	var e board.Event
 	e.Type = "message.posted"
 	e.Payload.Re = r.Str("board_thread")
-	e.Payload.By.Profile = "worker-1"
+	e.Payload.By.Profile = "rex/one"
 	e.Payload.By.Actor = r.Str("board_claim_actor")
 	e.Message = &board.Message{ID: "msg_reply", Channel: "work"}
 	if err := w.processBoardMessage("work", e); err != nil {
@@ -267,7 +266,7 @@ func TestLongWorkerTitleUsesBoundedOpaqueStateFilename(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := w.testBinding(t, task.ID())
-	if r == nil || r.Str("board_task_state") != "" {
+	if r == nil || r.Str("board_task_state") != "ready" {
 		t.Fatalf("created binding = %+v", r)
 	}
 	if len(filepath.Base(r.File)) != len("board--")+20+len(".json") {
@@ -374,7 +373,7 @@ func TestBlockedChildMarksParentPending(t *testing.T) {
 	parent.SetString("board_channel", "work")
 	parent.SetString("board_thread", "msg_parent")
 	parent.SetString("board_task_id", "msg_parent")
-	parent.SetString("board_role", "lead")
+	parent.SetNull("board_task_id")
 	parent.SetString("board_running", "true")
 	if err := parent.Write(); err != nil {
 		t.Fatal(err)
@@ -406,9 +405,9 @@ func TestBoardCursorIsDurableAndOpaque(t *testing.T) {
 	}
 }
 
-func TestLeadControlSessionPerExactChannel(t *testing.T) {
+func TestConversationsShareProjectButNotWindows(t *testing.T) {
 	a := testApp(t, &standIn{})
-	a.board = newBoardRuntime(board.Config{MaxActive: 3, Routes: []board.Route{
+	a.board = newBoardRuntime(board.Config{DefaultRepo: gitRepo(t), MaxActive: 3, Routes: []board.Route{
 		{Channel: "one/team"}, {Channel: "one-team"},
 	}})
 	defer a.board.Stop()
@@ -430,7 +429,7 @@ func TestLeadControlSessionPerExactChannel(t *testing.T) {
 			}
 			return []byte(`{"session_id":"s2","initial_windows":[{"window_id":"w3"}]}`), true
 		case "ls":
-			return []byte(`{"sessions":[{"session_id":"s1","label":"control / one/team"}]}`), true
+			return []byte(`{"sessions":[{"session_id":"s1","label":"alpha"}]}`), true
 		case "window":
 			if args[1] == "new" && args[3] == "s1" {
 				return []byte(`{"window_id":"w2"}`), true
@@ -445,7 +444,7 @@ func TestLeadControlSessionPerExactChannel(t *testing.T) {
 		}
 	}
 	first, second, third := w.testBinding(t, "first"), w.testBinding(t, "second"), w.testBinding(t, "third")
-	if strings.Join(labels, ",") != "control / one/team,control / one-team" || first.Str("session_id") != second.Str("session_id") || first.Str("session_id") == third.Str("session_id") || first.Str("window_id") == second.Str("window_id") || first.Str("path") == second.Str("path") || first.Str("board_profile") == second.Str("board_profile") {
+	if len(labels) != 1 || labels[0] != w.repoLabel(first.Str("repo")) || first.Str("session_id") != second.Str("session_id") || first.Str("session_id") != third.Str("session_id") || first.Str("window_id") == second.Str("window_id") || first.Str("path") != second.Str("path") || first.Str("path") != first.Str("repo") || first.Str("board_profile") == second.Str("board_profile") {
 		t.Fatalf("incorrect Lead grouping: %v, %v", labels, w.workspaces())
 	}
 }
@@ -558,55 +557,22 @@ func TestReviewWithMissingDependencyIsNeverClaimed(t *testing.T) {
 	}
 }
 
-func TestBlockedChildReplyWakesOnlyResponsibleLead(t *testing.T) {
+func TestChildUpdatesCoalesceForTaskParent(t *testing.T) {
 	w, parent := testBoardWatcher(t, &standIn{}, 1)
 	defer w.board.Stop()
-
-	parent.SetString("board_role", "lead")
-	parent.SetString("board_task_id", "")
-	parent.SetString("board_claim_actor", "")
-	parent.SetString("board_task_state", "")
-	if err := parent.Write(); err != nil {
-		t.Fatal(err)
-	}
-	child, err := w.newBinding("msg_choice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	child.SetString("board_thread", "msg_choice")
-	child.SetString("board_channel", "work")
-	child.SetString("board_role", "worker")
-	child.SetString("board_parent", parent.Str("board_thread"))
-	child.SetString("board_task_state", "blocked")
-	child.SetString("status", "closed")
-	if err := child.Write(); err != nil {
-		t.Fatal(err)
-	}
-	var choice board.TaskView
-	choice.Message.ID = "msg_choice"
-	choice.Message.Labels = map[string]string{"parent": parent.Str("board_thread")}
-	choice.Task.State = "blocked"
-	w.board.client.Run = func(_ context.Context, args ...string) ([]byte, error) {
-		if strings.Join(args, " ") != "read msg_choice --json" {
-			t.Fatalf("unexpected call %v", args)
+	child := board.TaskView{Message: board.Message{ID: "child", Channel: "work", Labels: map[string]string{"parent": parent.Str("board_thread")}}}
+	for _, state := range []string{"waiting", "ready", "claimed", "blocked", "ready", "claimed", "completed"} {
+		child.Task.State = state
+		if state == "claimed" {
+			child.Task.Epoch++
 		}
-		return json.Marshal(choice)
-	}
-	e := board.Event{Type: "message.posted", Message: &board.Message{Channel: "work", ID: "msg_reply"}}
-	e.Payload.Re = choice.ID()
-	for _, channel := range []string{"unrelated", "work"} {
-		choice.Message.Channel = channel
-		if err := w.processBoardMessage("work", e); err != nil {
+		if err := w.notifyParent(child); err != nil {
 			t.Fatal(err)
 		}
-		r := w.testBinding(t, parent.Str("board_thread"))
-		if got := r.Str("board_pending_notice") == "true"; got != (channel == "work") {
-			t.Fatalf("pending=%v for %s", got, channel)
+		cur, _ := records.Read(parent.File)
+		if cur.Str("board_child_notice") != "child" || !strings.Contains(boardWakePrompt(cur), "changed to "+state) {
+			t.Fatal(boardWakePrompt(cur))
 		}
-	}
-	r := w.testBinding(t, parent.Str("board_thread"))
-	if !strings.Contains(boardWakePrompt(r), "read msg_choice --json") || len(w.workspaces()) != 2 {
-		t.Fatal("missing child context or duplicate workspace")
 	}
 }
 
@@ -616,7 +582,7 @@ func TestResyncPreservesUnverifiedCapacity(t *testing.T) {
 	}}
 	w, r := testBoardWatcher(t, s, 2)
 	defer w.board.Stop()
-	r.SetString("board_role", "lead")
+	r.SetNull("board_task_id")
 	r.SetString("board_task_id", "")
 	r.SetString("board_task_state", "")
 	r.SetString("board_claim_actor", "")
@@ -681,11 +647,11 @@ func TestFailedResumeStartsFreshInRetainedCheckout(t *testing.T) {
 	if err := w.restartManagedBinding(r); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(launch, "Read the whole task") || strings.Contains(launch, "session resume") {
+	if !strings.Contains(launch, "Read the whole thread") || strings.Contains(launch, "session resume") {
 		t.Fatalf("expected a fresh start with thread context, got %q", launch)
 	}
 	current, ok := records.Read(r.File)
-	if !ok || current.Str("path") != dir || current.Str("board_claim_actor") != "claim-before-test" || current.Str("board_need_prompt") != "false" || current.Str("board_running") != "true" {
+	if !ok || current.Str("path") != dir || current.Str("board_claim_actor") != "local+rex/one" || current.Str("board_need_prompt") != "false" || current.Str("board_running") != "true" {
 		t.Fatal("failed to recover the active binding and claim")
 	}
 	if data, err := os.ReadFile(file); err != nil || string(data) != "keep" {
@@ -693,24 +659,15 @@ func TestFailedResumeStartsFreshInRetainedCheckout(t *testing.T) {
 	}
 }
 
-func TestLeadVerificationOnStartAndWake(t *testing.T) {
+func TestConversationAndTaskPrompts(t *testing.T) {
 	r := records.New("unused")
 	r.SetString("board_thread", "parent")
-	r.SetString("board_role", "lead")
-	if strings.Contains(boardWakePrompt(r), integrationCheck) {
-		t.Fatal("ordinary discussion received integration instructions")
-	}
-	r.SetString("board_task_state", "claimed")
-	r.SetString("board_claim_actor", "owner+lead-1")
-	r.SetInt("board_claim_epoch", 1)
-	for _, prompt := range []string{leadPrompt("work", "parent", ""), leadPrompt("work", "parent", "parent"), boardWakePrompt(r)} {
-		if !strings.Contains(prompt, "Leave the parent open") || !strings.Contains(prompt, "Only after all checks pass") {
-			t.Fatal("missing failure or success condition for parent completion")
+	r.SetString("board_channel", "work")
+	r.SetString("board_task_id", "parent")
+	for _, prompt := range []string{conversationPrompt(r), taskPrompt(r)} {
+		if !strings.Contains(prompt, "--label parent=parent") || strings.Contains(prompt, "Lead") || strings.Contains(prompt, "control folder") {
+			t.Fatal(prompt)
 		}
-	}
-	r.SetString("board_role", "worker")
-	if strings.Contains(boardWakePrompt(r), integrationCheck) {
-		t.Fatal("worker received parent completion instructions")
 	}
 }
 
@@ -730,7 +687,7 @@ func TestOwnedNoticeAtCapacityAfterArchivedRecord(t *testing.T) {
 	prior.SetString("board_channel", "work")
 	prior.SetString("board_thread", "msg_prior")
 	prior.SetString("board_task_state", "completed")
-	prior.SetString("board_role", "worker")
+	prior.SetString("board_task_id", prior.Str("board_thread"))
 	prior.SetString("status", "archived")
 	if err := prior.Write(); err != nil {
 		t.Fatal(err)
@@ -815,7 +772,7 @@ func TestAssignmentSelectsOnlyLocalWorker(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := w.testBinding(t, task.ID())
-	if r == nil || r.Str("board_profile") != "rex/new" || r.Str("board_role") != "worker" {
+	if r == nil || r.Str("board_profile") != "rex/new" || !isTask(r) {
 		t.Fatal("later assignment did not select the worker")
 	}
 }

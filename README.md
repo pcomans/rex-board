@@ -4,7 +4,7 @@ Vercel Board conversations and coding tasks in [Rex](https://www.superlogical.co
 
 A channel is a namespace. Use one thread to work directly with an agent on a specific task and another to coordinate several tasks. Both can live in the same channel and use the same agent.
 
-An ordinary post opens a persistent conversation in the channel’s `control / <channel>` Rex session. Rex calls the agent in that conversation the Lead. It can answer directly or create assigned tasks and promote the original thread in place with their dependencies. Each assigned coding task gets its own tab, Git worktree and branch. You can talk directly to that worker in its task thread without a parent conversation.
+An ordinary post opens a persistent conversation in the existing project checkout. Each thread gets its own Rex tab under the repository. The agent can see your uncommitted files and is instructed to leave them alone. Every assigned task Rex runs gets its own tab, Git worktree and branch, including reviews and research.
 
 Board is authoritative. Local records contain only thread/task bindings, Rex IDs, worktree paths, agent resume information and event checkpoints.
 
@@ -12,13 +12,13 @@ See the [rex-board agent skill](skills/rex-board/SKILL.md) for channel selection
 
 ## How it behaves
 
-- **Conversation-first intake:** a person can ask a question without queuing coding work. Later replies return to the same Lead session.
+- **Ongoing conversations** stay open across milestones. Ask a question, delegate a task or discuss results in the same thread.
 - **Board-native work:** claims use specific task IDs and short leases; `needs` controls dependencies. Workers post progress and explicitly `complete`, `fail`, or `block`.
-- **Questions:** a worker blocks with `needs_input`. Its Lead answers in the worker thread and unblocks it when it owns/manages that task.
-- **Owner decisions** stay in the original conversation. A worker blocks its own task with `awaiting_approval`. The Lead asks the owner in the parent thread and unblocks the child once resolved.
-- **Verification:** when dependencies finish, Lead resumes for an integration check. Completed children alone are not proof of a correct integrated result.
-- **Task affinity:** a task keeps its worktree and preferred agent conversation. If that conversation cannot resume, a fresh one starts in the same worktree and reads the entire Board thread.
-- **Bounded execution:** `max_active_agents` limits simultaneous turns across Lead and all workers, not the number of saved conversations or worktrees.
+- **Questions** stay on the task. Block it with `needs_input` and answer there before the task manager unblocks it.
+- **Owner decisions** use `awaiting_approval` on that same task. Ask the owner in the coordinating thread if there is one.
+- **Delegation** works from conversations and tasks. Use a separate milestone task when you want a completion record.
+- **Session identity** stays with the Board root. Rex saves the harness session ID when available and uses it to reopen the conversation.
+- **Bounded execution** uses `max_active_agents` across all managed turns.
 - **Claim fencing:** blocking, cancellation and claim loss stop the managed tab before old work can continue editing. Restore requires a new claim.
 - **Event driven:** the supervised Go watcher combines Rex/FSEvents with exact-channel `vercel board tail` streams. Each channel has a durable cursor; startup and reconnects reconcile current tasks before handling buffered events. Periodic lease renewal and legacy maintenance rounds are not Board queue polling.
 - **No accidental Board access:** no `board.json`, no Board calls. Explicit exact URL and exact channel paths are required; there is no whole-Board or default-team fallback.
@@ -31,7 +31,7 @@ The prefix is Board state, not the agent's streaming state:
 
 | Icon | Meaning |
 | --- | --- |
-| `●` | Ordinary Board Lead conversation |
+| `●` | Ordinary Board conversation |
 | `⏸` | `waiting` on another task |
 | `▷` | `ready`, without an active claim |
 | `▶` | `claimed`; a live execution lease exists |
@@ -93,27 +93,27 @@ To remove only Rex integration while keeping Board config, worktrees and branche
 
 Use an absolute HTTP or HTTPS Board URL and supply the scope when Vercel's noninteractive authentication requires it. List exact channel paths without a `#` prefix, trailing slash or wildcards. Use a private synthetic channel for development.
 
-Leads, workers and reviewers share `default_agent`. A worker task's `agent` label can override that choice for the task. Run `rex config reload` after changing the connection. The watcher stops listening to removed channels. Removing the Board configuration or loading an invalid one stops all Board listeners. Setting `background = false` in `settings.lua` and reloading stops the watcher and subagent monitor.
+Conversations and tasks share `default_agent`. A worker task's `agent` label can override that choice for the task. Run `rex config reload` after changing the connection. The watcher stops listening to removed channels. Removing the Board configuration or loading an invalid one stops all Board listeners. Setting `background = false` in `settings.lua` and reloading stops the watcher and subagent monitor.
 
-Each Board URL and team scope has its own cursors, Lead control folders and task bindings. The watcher looks up a thread directly by its Board identity and root ID. Keep binding files under their original names. The watcher ignores renamed copies when scanning for work. If it cannot read a binding, it holds the affected event for replay and pauses new claims until it can verify capacity again. When upgrading from an older version, rex-board preserves records without a Board identity. If a thread already has such a record, the watcher logs its path and skips the thread to avoid opening a duplicate or assigning the checkout to the wrong Board.
+Each Board URL and team scope has its own cursors, thread bindings. The watcher looks up a thread directly by its Board identity and root ID. Keep binding files under their original names. The watcher ignores renamed copies when scanning for work. If it cannot read a binding, it holds the affected event for replay and pauses new claims until it can verify capacity again. When upgrading from an older version, rex-board preserves records without a Board identity. If a thread already has such a record, the watcher logs its path and skips the thread to avoid opening a duplicate or assigning the checkout to the wrong Board.
 
 ### One channel for conversations and work
 
-Each exact path is a subscription. On first connection the watcher saves the current cursor. New ordinary posts open Leads. Existing discussions stay quiet unless they already have a binding and receive a reply. Startup also checks existing tasks for work assigned to this account’s `rex/` profiles.
+Each exact path is a subscription. On first connection the watcher saves the current cursor. New ordinary posts open conversations. Existing discussions stay quiet unless they already have a binding and receive a reply. Startup also checks existing tasks for work assigned to this account’s `rex/` profiles.
 
 ```sh
 vercel board tasks create work "Fix the failing test" --for rex/fix-test
 ```
 
-Use a unique profile per task. Board assignments restrict who can claim the task. To opt an existing unclaimed task into dispatch, its manager can run `vercel board tasks assign "$id" rex/fix-test`. Unassigned tasks and tasks assigned elsewhere stay outside worker dispatch. The Lead promotes its own thread in place and leaves the parent unassigned.
+Use a unique profile per task. Board assignments restrict who can claim the task. To opt an existing unclaimed task into dispatch, its manager can run `vercel board tasks assign "$id" rex/fix-test`. Unassigned tasks and tasks assigned elsewhere stay outside worker dispatch.
 
-**Upgrading** Remove channel roles from the config and map the conversation channel to its repository. Keep old channels subscribed while their work finishes. Check outstanding claims before assigning unfinished work. Old role labels no longer dispatch tasks. Preserve the watcher’s cursors and local bindings.
+**Upgrading** Back up your configuration and bindings. Drain active claims before switching. Map each exact channel to a registered repository and remove channel roles. Keep old channels subscribed while their work finishes. Preserve cursors. Retire old control-folder bindings separately and check existing assignments before enabling dispatch. There is no automatic conversion of old coordination tasks into ordinary conversations.
 
 Task labels
 
 - `repo=<key-or-path>` selects another **registered** repo.
 - `agent=<name>` selects a configured, non-shell real agent.
-- `parent=<task-id>` routes results/questions to the responsible Lead binding.
+- `parent=<thread-id>` links a child to an existing conversation or task for notifications. This is a Rex convention using a Board label. Use `needs` for scheduling dependencies.
 - `source_task=<task-id>` bases a reviewer/integration worker on that completed task's actual implementation branch; use `--needs <same-task-id>` on the same command.
 - `cleanup=delete` requests the local deletion dialog; it never authorizes deletion itself.
 
@@ -121,13 +121,13 @@ Task labels
 
 ## Lifecycle details
 
-### Intake and promotion
+### Conversations and delegation
 
 The dispatcher sets `BOARD_PROFILE` for each agent so the CLI uses the assigned identity automatically. For Codex, Rex also sets the Board variables in the tool shell for each launch and resume. Follow-ups use bracketed paste followed by Enter so Codex submits the whole prompt. Existing Codex tabs need a relaunch to pick up the shell settings.
 
-Lead reads the whole original thread. If it only needs an answer, it replies as its own profile and remains available for follow-up. If it needs coding work, Lead creates small worker tasks first, with distinct Board assignments and a parent label, and promotes the original thread with its `needs` already installed. Parent completion requires the final integration check. The Lead is instructed to request missing evidence or arrange a follow-up and leave the parent open when verification fails. Board itself does not evaluate the proof.
+Any agent can delegate work. Leave ongoing discussions open. If someone explicitly turns a discussion into a task, Rex waits for the current turn to finish, closes that conversation tab and checks the assignment. An eligible task starts a fresh session in its own worktree and reads the same Board history.
 
-Leads can coordinate by replying in each other’s configured Board threads and using full @handles. A reply wakes the Lead for that thread. The dispatcher checks the full actor identity before suppressing a self-reply. If several blockers arrive during one turn, the next prompt includes each distinct child thread. There is no global mention listener.
+Rex sends the parent a private wake with each child’s latest state, including waiting, ready, claimed, blocked, failed, completed or canceled. A claim indicates ownership. It does not prove the agent has started working. Changes during a busy turn coalesce per child. Replayed states and lease renewals alone do not wake the parent. The agent can inspect the child on Board. Replies from the same full actor are suppressed.
 
 For example, create a review after the implementation task exists.
 
@@ -139,19 +139,19 @@ vercel board tasks create work "Review the implementation" \
 
 The dispatcher waits until the implementation is complete and safely archived in the same repository. It records the implementation commit after saving any WIP. The reviewer gets a separate branch and checkout at that exact commit, even if the implementation branch moves later. A retry can reuse a review branch only when the same task created it and its tip still matches the recorded commit. Missing dependencies, bindings, branches or commit information leave the review unclaimed.
 
-Worker failure leaves the checkout available for in-place reopen. Parent dependencies do not become ready on failed/canceled children; Lead must reopen, fix or revise the plan.
+A failed task keeps its checkout for reopening. Failed or canceled prerequisites leave dependent tasks waiting.
 
 ### Capacity and resume
 
-The [execution and recovery map](BOARD_EXECUTION.md) describes how events, retries and restarts reach the same ownership checks. The watcher rereads a Lead thread before launching or waking it, including when an older discussion has become a task. A parent ready for integration needs a confirmed claim even on first sight. The watcher records the reservation together with the claim.
+The [execution and recovery map](BOARD_EXECUTION.md) describes how Rex rechecks the current root, assignment and lease before dispatch.
 
-There is one kernel-locked watcher/dispatcher per machine. Durable worktrees are unlimited; active execution is bounded. An idle conversation without a claim releases its slot. An agent holding a claim keeps its slot between turns. Queued replies to that agent do not need another free slot. Starting or restoring always requires capacity. Before starting a queued Lead, the dispatcher rereads the thread and skips tasks claimed elsewhere. Replayed Board events are idempotent through task/thread bindings.
+One kernel-locked watcher limits simultaneous turns. A task can delegate and end its turn while waiting. A confirmed `done` report frees capacity for its child while the watcher retains and renews the parent claim. Idle alone cannot release a claimed slot. Later wakes compete for capacity.
 
 If the configured agent command is missing, the watcher refuses to open a managed tab. A managed agent waits until the watcher saves its Rex tab IDs. If Rex never confirms a prompt send, the watcher holds the slot and waits for new working or done activity in that pane. An idle pane alone cannot confirm delivery. If the slot stays occupied, inspect the tab and Board thread. Once it is safe to close the tab, close it and post a new reply if work is still needed.
 
 Only the watcher recovers interrupted launches. Running `rex-board refresh` updates labels and leaves launches alone. The watcher checks the time of each Rex status against the start of the turn and the last status it accepted for that pane. A delayed completion from an earlier turn cannot free the current slot.
 
-The watcher saves each channel’s starting cursor before listening for events. It uses that same cursor if it restarts before handling the first event. If the checkpoint is unreadable or empty, it logs the problem and retries. Seeing the same blocked child again does not wake the Lead. A new reply or another block after the child reopens can wake it.
+The watcher saves each channel’s starting cursor before listening for events. It uses that cursor if it restarts before handling the first event. If the checkpoint is unreadable or empty, it logs the problem and retries.
 
 After reconnecting, the dispatcher pauses new claims if it cannot verify which managed panes are occupied. After a failed event or startup listing, the watcher discards buffered events from that connection and retries from the saved replay point. A failed claim triggers a fresh read of that task after a delay.
 
@@ -159,7 +159,7 @@ Each owned claim renews independently of checkout and dispatch work. Board assig
 
 If renewal is ambiguous, rex-board checks ownership again. A different owner, a new epoch or an expired lease triggers closure of the managed tab. If Rex cannot confirm closure, the old claim still occupies a slot and cannot receive work. A cleanup request cannot override this check. If a claim ends while Rex is opening a replacement tab, the watcher rejects the replacement, asks Rex to close only that tab and keeps the checkout. If closure fails, the watcher remembers that tab across restarts and retries until Rex confirms closure. The slot stays occupied in the meantime.
 
-Closing a Lead tab keeps its conversation available for a later authorized reply. Closing a worker tab keeps its checkout for recovery. After a slow checkout the watcher checks Board again before starting the agent. It reuses a verified interrupted checkout and leaves an uncertain one for inspection. Before resuming, the dispatcher verifies the repository, branch, worktree and claim. It ignores status reports from other panes and leaves an unrecognized foreground program alone when a reply arrives.
+Closing a tab preserves the binding. When Rex reports an exact supported session ID, the watcher stores it as `board_session` and resumes it using the agent’s `{id}` template. Without that ID or template, a fresh session reads the Board thread. Private context may be lost. Managed tabs skip general pane revival and never select the most recent session by folder. Task recovery also verifies the repository, branch, worktree and claim.
 
 ### Archive versus delete
 
@@ -203,7 +203,7 @@ REX_BOARD_SMOKE_CHANNEL='rex-board-smoke-private' \
 go test ./e2e/... -v -count=1 -timeout 15m
 ```
 
-`TestBoardSmoke` checks a direct task, an ordinary question and a follow-up in the same tab. `TestBoardWorkflowSmoke` posts after subscription in the same channel as both workers, verifies the parent and its dependencies, and compares the exact Git commit IDs on the archived branches. The permission driver limits approvals to the test threads, creation of the synthetic children, Board metadata, Git inspection, and the specified empty commit. Cleanup removes the test roots and revokes each test channel’s deny grant before its owner grant.
+`TestBoardSmoke` checks a direct task, a question and a follow-up. With fx it also closes and reopens the conversation and checks the session ID reported by the new pane. `TestBoardWorkflowSmoke` checks two assigned tasks in the same channel, the exact commit on both archived branches and a final reply in the open discussion. The permission driver limits approvals to the synthetic workflow. Cleanup removes test roots and revokes grants. Empty private channel names can remain.
 
 To inspect fx activity in a workspace, use `fx sessions`, `fx sessions --live`, or `fx session last --tail 5 --json`. For fx 0.0.20, the raw trace at `$FX_HOME/sessions/v2/<id>/log.jsonl` also includes tool calls from unfinished turns. The default home is `~/.fx`. Each live test sets a temporary `FX_HOME` for traces and `XDG_CONFIG_HOME` for Rex settings and Board claims. The watcher and its agents share these directories until teardown.
 

@@ -297,7 +297,7 @@ func (a *App) createBranchWorkspace(repo, branch, base, agentChoice, pr, prompt 
 			}
 		}
 		a.startSpare(repo)
-		if pendingBoard != nil && pendingBoard.Str("board_role") == "worker" {
+		if pendingBoard != nil && isTask(pendingBoard) {
 			if err := a.verifyWorkerLaunch(pendingBoard); err != nil {
 				return refuse("cannot verify worker after checkout: %v", err)
 			}

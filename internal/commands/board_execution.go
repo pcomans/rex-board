@@ -25,41 +25,28 @@ func (b *boardRuntime) executionFor(r *records.Record, t board.TaskView) executi
 		t.ID() != r.Str("board_thread") || t.Message.Channel != r.Str("board_channel") || t.Message.Deleted {
 		return noTurn
 	}
-	if r.Str("board_role") == "lead" && t.Task.For != "" {
+	if !isTask(r) {
+		if t.Task.State == "" && !hasLocalClaim(r) {
+			return discussion
+		}
 		return noTurn
 	}
-	if r.Str("board_role") == "worker" && t.Task.For != "" && t.WorkerProfile() != r.Str("board_profile") {
+	if t.WorkerProfile() == "" || t.WorkerProfile() != r.Str("board_profile") {
 		return noTurn
 	}
 	if hasLocalClaim(r) {
-		if t.Task.HeldBy(leaseOwner(r)) && leaseActive(r) && leaseDeadline(t.Task.Claim.Until).After(time.Now()) {
+		if t.Task.For == leaseOwner(r).Actor && t.Task.HeldBy(leaseOwner(r)) && leaseActive(r) && leaseDeadline(t.Task.Claim.Until).After(time.Now()) {
 			return ownedTurn
 		}
 		return noTurn
 	}
-	switch r.Str("board_role") {
-	case "worker":
-		if t.Task.State == "ready" && t.WorkerProfile() != "" && t.Label("cleanup") != "delete" {
-			return acquireClaim
-		}
-	case "lead":
-		switch t.Task.State {
-		case "":
-			if r.Str("board_task_id") == "" {
-				return discussion
-			}
-		case "ready":
-			if integrationReady(t) {
-				return acquireClaim
-			}
-			return discussion
-		case "waiting", "blocked", "failed":
-			// A Lead can coordinate a dependency or answer without completing the parent.
-			return discussion
-		}
+	if t.Task.State == "ready" && t.Label("cleanup") != "delete" {
+		return acquireClaim
 	}
 	return noTurn
 }
+
+func isTask(r *records.Record) bool { return r.Str("board_task_id") != "" }
 
 // Read the root even for a discussion. It may have been promoted while
 // a snapshot, reply or resume was waiting in the event loop.
@@ -88,7 +75,7 @@ func (w *watcher) acquire(r *records.Record, t board.TaskView) (*records.Record,
 	}
 	// Board may have returned this task to the pool between the read
 	// and the claim. Never launch or renew a claim for a different assignment.
-	if r.Str("board_role") == "worker" && claimed.Task.Claim.Actor != t.Task.For {
+	if claimed.Task.Claim.Actor != t.Task.For {
 		return nil, fmt.Errorf("Board returned an unexpected claim actor for %s", t.ID())
 	}
 	if claimed.Task.For != t.Task.For {
@@ -121,11 +108,9 @@ func (a *App) verifyWorkerLaunch(r *records.Record) error {
 	return nil
 }
 
-// Root events, capacity changes, retries and replies converge
-// here. Only a pending binding can start without a notice or integration.
-func (w *watcher) dispatchLead(r *records.Record) error {
-	if deliveryPending(r) || rollbackPending(r) || r.Str("board_running") == "true" || r.Str("board_need_prompt") == "true" ||
-		(!holdsBoardSlot(r) && w.turnSlotsUsed() >= w.board.config.MaxActive) {
+// A conversation may become a task while waiting for a slot or a reply.
+func (w *watcher) dispatchConversation(r *records.Record) error {
+	if holdsBoardSlot(r) || w.turnSlotsUsed() >= w.board.config.MaxActive {
 		return nil
 	}
 	t, turn, err := w.board.currentExecution(r)
@@ -133,53 +118,30 @@ func (w *watcher) dispatchLead(r *records.Record) error {
 		w.board.retryTask(r.Str("board_channel"), r.Str("board_thread"))
 		return err
 	}
-	if turn == noTurn {
-		if t.Message.Channel == r.Str("board_channel") && !t.Message.Deleted && terminalTaskState(t.Task.State) {
-			return w.processBoardTask(t)
-		}
+	if t.Task.State != "" && t.Message.Channel == r.Str("board_channel") {
+		return w.processBoardTask(t)
+	}
+	if turn != discussion {
 		return nil
-	}
-	if t.Task.State != "" {
-		if err := w.syncBoardBinding(t, r); err != nil {
-			return err
-		}
-	}
-	if turn == acquireClaim {
-		r, err = w.acquire(r, t)
-		if err != nil || r == nil {
-			return err
-		}
 	}
 	if r.Str("status") == "pending" {
-		return w.openLead(r, false)
+		return w.openConversation(r, false)
 	}
-	if r.Str("board_pending_notice") != "true" && turn != acquireClaim {
-		return nil
+	if r.Str("board_pending_notice") == "true" {
+		return w.wakeBinding(r)
 	}
-	return w.wakeBinding(r)
+	return nil
 }
 
-// An idle event or failed resume can arrive after a promotion. Read the
-// current owner before sending anything or replacing the resumed process.
 func (w *watcher) resumeAllowed(r *records.Record) (*records.Record, bool) {
 	t, turn, err := w.board.currentExecution(r)
+	if err == nil && !isTask(r) && t.Task.State != "" && t.Message.Channel == r.Str("board_channel") {
+		err = w.processBoardTask(t)
+	}
 	if err != nil {
+		w.logf("Board resume: %v", err)
 		w.board.retryTask(r.Str("board_channel"), r.Str("board_thread"))
 		return nil, false
-	}
-	if turn == noTurn && r.Str("board_role") == "lead" && t.Message.Channel == r.Str("board_channel") && !t.Message.Deleted && (t.Task.State == "claimed" || terminalTaskState(t.Task.State)) {
-		if err := w.processBoardTask(t); err != nil {
-			w.logf("Board resume: %v", err)
-			w.board.retryTask(r.Str("board_channel"), r.Str("board_thread"))
-		}
-		return nil, false
-	}
-	if turn == acquireClaim && r.Str("board_role") == "lead" {
-		if err := w.syncBoardBinding(t, r); err != nil {
-			return nil, false
-		}
-		current, err := w.acquire(r, t)
-		return current, err == nil && current != nil
 	}
 	return r, turn == discussion || turn == ownedTurn
 }
@@ -193,6 +155,7 @@ func orphanReservation(r *records.Record) bool {
 }
 
 func markTurnStarted(r *records.Record) {
+	r.SetNull("board_yielded")
 	r.SetString("board_running", "true")
 	r.SetString("board_turn_at", time.Now().UTC().Format(time.RFC3339Nano))
 }
@@ -211,11 +174,11 @@ func (w *watcher) preparedCheckout(r *records.Record) bool {
 	return true
 }
 
-// A claimed worker can be idle between turns. Its lease still consumes
-// capacity, and delivering a reply to it doesn't need a second slot.
+// Only a confirmed end of turn frees a claimed agent's slot. A permission
+// prompt, unknown status or unconfirmed shutdown retains it.
 func holdsBoardSlot(r *records.Record) bool {
 	return r.Str("board_thread") != "" && (r.Str("board_running") == "true" || r.Str("board_reserved") == "true" ||
-		hasLocalClaim(r) || rollbackPending(r) || deliveryPending(r))
+		(hasLocalClaim(r) && (r.Str("board_yielded") != "true" || !leaseActive(r))) || rollbackPending(r) || deliveryPending(r))
 }
 
 func (w *watcher) turnSlotsUsed() int {

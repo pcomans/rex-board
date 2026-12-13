@@ -39,7 +39,7 @@ func TestBoardLaunchBarrier(t *testing.T) {
 					if slices.Contains(args, "XDG_CONFIG_HOME="+configHome) {
 						t.Fatal("normal launch overrode Rex config directory")
 					}
-					for _, want := range []string{"BOARD_URL=" + w.board.config.URL, "BOARD_PROFILE=worker-1", "BOARD_TASK=msg_running", "VERCEL_ORG_ID=sample-team", "FX_HOME=" + w.fx} {
+					for _, want := range []string{"BOARD_URL=" + w.board.config.URL, "BOARD_PROFILE=rex/one", "BOARD_TASK=msg_running", "VERCEL_ORG_ID=sample-team", "FX_HOME=" + w.fx} {
 						if !slices.Contains(args, want) {
 							t.Fatalf("missing launch argument %q", want)
 						}
@@ -115,7 +115,7 @@ func TestCodexBoardShell(t *testing.T) {
 			i := slices.Index(args, "codex")
 			want := []string{"codex",
 				"-c", `shell_environment_policy.set.BOARD_URL="https://example.invalid/api/board"`,
-				"-c", `shell_environment_policy.set.BOARD_PROFILE="worker-1"`,
+				"-c", `shell_environment_policy.set.BOARD_PROFILE="rex/one"`,
 				"-c", `shell_environment_policy.set.BOARD_TASK="msg_running"`,
 				"-c", `shell_environment_policy.set.VERCEL_ORG_ID="sample-team"`}
 			if i < 0 || !slices.Equal(args[i:], append(want, command[1:]...)) {
@@ -135,7 +135,7 @@ func TestBoardPromptRecovery(t *testing.T) {
 			w, r := testBoardWatcher(t, &standIn{}, 1)
 			defer w.board.Stop()
 			clearLease(r)
-			r.SetString("board_role", "lead")
+			r.SetNull("board_task_id")
 			r.SetString("agent", "Codex")
 			r.SetString("board_block", "b9")
 			r.SetString("board_pending_notice", "true")
@@ -217,52 +217,33 @@ func TestParentNotificationReplay(t *testing.T) {
 	w, parent := testBoardWatcher(t, &standIn{}, 1)
 	defer w.board.Stop()
 	clearLease(parent)
-	parent.SetString("board_role", "lead")
+	parent.SetNull("board_task_id")
 	parent.SetString("board_running", "true")
 	if err := parent.Write(); err != nil {
 		t.Fatal(err)
 	}
 	task := board.TaskView{Message: board.Message{ID: "choice", Labels: map[string]string{"parent": parent.Str("board_thread")}}, Task: board.Task{State: "blocked", Epoch: 1}}
-	check := func(reply string, want bool) {
+	check := func(want bool) {
 		t.Helper()
 		w = w.App.newWatcher()
-		if err := w.notifyParent(task, reply); err != nil {
+		if err := w.notifyParent(task); err != nil {
 			t.Fatal(err)
 		}
 		cur, _ := records.Read(parent.File)
 		if (cur.Str("board_pending_notice") == "true") != want || (cur.Str("board_child_notice") == task.ID()) != want {
-			t.Fatalf("state=%s epoch=%d reply=%q want wake=%v", task.Task.State, task.Task.Epoch, reply, want)
+			t.Fatalf("state=%s epoch=%d want wake=%v", task.Task.State, task.Task.Epoch, want)
 		}
 		if err := records.Update(parent.File, consumeNotices); err != nil {
 			t.Fatal(err)
 		}
 	}
-	check("", true)
-	check("", false)
-	check("reply-1", true)
-	check("", false)
-	check("reply-1", false)
-	check("reply-2", true)
-	task.Task.State = "ready"
-	check("", false)
-	task.Task.State = "blocked"
-	check("", true)
-	task.Task.Epoch++
-	check("", true)
-	check("", false)
-	task.Message.ID = "worker"
-	task.Task.State = "failed"
-	for _, want := range []bool{true, false} {
-		if err := w.processWorkerTask(task); err != nil {
-			t.Fatal(err)
+	for _, state := range []string{"waiting", "ready", "claimed", "blocked", "ready", "claimed", "failed", "ready", "claimed", "canceled"} {
+		task.Task.State = state
+		if state == "claimed" {
+			task.Task.Epoch++
 		}
-		cur, _ := records.Read(parent.File)
-		if (cur.Str("board_pending_notice") == "true") != want || (cur.Str("board_child_notice") == task.ID()) != want {
-			t.Fatal("incorrect worker notification")
-		}
-		if err := records.Update(parent.File, consumeNotices); err != nil {
-			t.Fatal(err)
-		}
+		check(true)
+		check(false)
 	}
 }
 
@@ -348,7 +329,7 @@ func TestCopiedBindingCannotDispatch(t *testing.T) {
 	w, r := testBoardWatcher(t, s, 2)
 	defer w.board.Stop()
 	clearLease(r)
-	r.SetString("board_role", "lead")
+	r.SetNull("board_task_id")
 	r.SetString("board_task_id", "")
 	r.SetString("board_task_state", "")
 	r.SetString("agent", "fx")
@@ -389,7 +370,7 @@ func TestUnreadableBindingKeepsReplyForReplay(t *testing.T) {
 	w, r := testBoardWatcher(t, &standIn{}, 1)
 	defer w.board.Stop()
 	clearLease(r)
-	r.SetString("board_role", "lead")
+	r.SetNull("board_task_id")
 	r.SetString("board_running", "true")
 	if err := w.board.checkpoint(w.App, "work", "before"); err != nil {
 		t.Fatal(err)

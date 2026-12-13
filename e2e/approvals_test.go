@@ -22,7 +22,9 @@ type smokeBinding struct {
 	Name         string `json:"name"`
 	Path         string `json:"path"`
 	WindowID     string `json:"window_id"`
-	Role         string `json:"board_role"`
+	Block        string `json:"board_block"`
+	Conversation string `json:"board_session"`
+	Running      string `json:"board_running"`
 	Profile      string `json:"board_profile"`
 	Status       string `json:"status"`
 	SourceBranch string `json:"board_source_branch"`
@@ -185,7 +187,7 @@ func smokeCommand(cmd string, r smokeBinding, ids map[string]bool, parent, work 
 	if strings.ContainsAny(cmd, "\r\n$`") {
 		return false
 	}
-	if r.Role == "worker" && work != "" {
+	if r.TaskID != "" && work != "" {
 		if smokeGitShow.MatchString(cmd) {
 			return true
 		}
@@ -238,7 +240,7 @@ func smokeCommand(cmd string, r smokeBinding, ids map[string]bool, parent, work 
 	if args[3] == "complete" {
 		return len(args) == 6 && args[4] == r.TaskID && !strings.HasPrefix(args[5], "-")
 	}
-	if args[3] != "create" || r.Role != "lead" || work == "" {
+	if args[3] != "create" || r.TaskID != "" || work == "" {
 		return false
 	}
 	isChild := args[4] == work
@@ -246,7 +248,7 @@ func smokeCommand(cmd string, r smokeBinding, ids map[string]bool, parent, work 
 	assigned := ""
 	switch args[4] {
 	case parent:
-		args = args[5:]
+		return false
 	case work:
 		if strings.HasPrefix(args[5], "-") {
 			return false
@@ -379,28 +381,33 @@ func stopSmokeWatcher(t *testing.T, watch *exec.Cmd, root string) {
 		if r.SessionID == "" || r.Status != "active" {
 			continue
 		}
-		// Close only this test's own window if the session has other tabs.
-		out, err := exec.Command("rex", "window", "ls", "-s", r.SessionID, "--json").Output()
-		var view struct {
-			Windows []struct {
-				ID string `json:"window_id"`
-			}
+		closeSmokeWindow(t, r)
+	}
+}
+
+// Close only this test's own window if the session has other tabs.
+func closeSmokeWindow(t *testing.T, r smokeBinding) {
+	t.Helper()
+	out, err := exec.Command("rex", "window", "ls", "-s", r.SessionID, "--json").Output()
+	var view struct {
+		Windows []struct {
+			ID string `json:"window_id"`
 		}
-		if err != nil || json.Unmarshal(out, &view) != nil {
-			t.Errorf("cannot verify test window %s", r.WindowID)
+	}
+	if err != nil || json.Unmarshal(out, &view) != nil {
+		t.Errorf("cannot verify test window %s", r.WindowID)
+		return
+	}
+	for _, win := range view.Windows {
+		if win.ID != r.WindowID {
 			continue
 		}
-		for _, win := range view.Windows {
-			if win.ID != r.WindowID {
-				continue
-			}
-			args := []string{"window", "close", "-s", r.SessionID, r.WindowID}
-			if len(view.Windows) == 1 {
-				args = []string{"kill", r.SessionID}
-			}
-			if err := exec.Command("rex", args...).Run(); err != nil {
-				t.Errorf("close smoke window: %v", err)
-			}
+		args := []string{"window", "close", "-s", r.SessionID, r.WindowID}
+		if len(view.Windows) == 1 {
+			args = []string{"kill", r.SessionID}
+		}
+		if err := exec.Command("rex", args...).Run(); err != nil {
+			t.Errorf("close smoke window: %v", err)
 		}
 	}
 }
@@ -419,7 +426,7 @@ func waitForBinding(ctx context.Context, root, id, status string) smokeBinding {
 }
 
 func TestOnlySyntheticSmokeCommands(t *testing.T) {
-	r := smokeBinding{Role: "lead", Thread: "msg_root", TaskID: "msg_root", Profile: "lead-1"}
+	r := smokeBinding{Thread: "msg_root", Profile: "lead-1"}
 	ids := map[string]bool{"msg_root": true, "msg_impl": true}
 	for cmd, want := range map[string]bool{
 		"vercel board read msg_root --json":             true,

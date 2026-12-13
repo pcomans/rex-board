@@ -296,8 +296,8 @@ func (w *watcher) handleBoard(in boardInput) {
 			w.retryResume(r)
 			return
 		}
-		if r != nil && r.Str("board_role") == "lead" {
-			if err := w.dispatchLead(r); err != nil {
+		if r != nil && !isTask(r) {
+			if err := w.dispatchConversation(r); err != nil {
 				w.logf("Board retry %s: %v", in.retryID, err)
 			}
 			return
@@ -333,7 +333,7 @@ func (w *watcher) handleBoard(in boardInput) {
 		// snapshot waited in the input buffer. Never fence on that stale view.
 		var r *records.Record
 		r, err = w.bindingByThread(t.ID())
-		if err == nil && r != nil && hasLocalClaim(r) {
+		if err == nil && r != nil && (hasLocalClaim(r) || !isTask(r)) {
 			t, err = rt.client.Task(rt.ctx, t.ID())
 		}
 		if err == nil && t.Message.Channel == in.channel {
@@ -411,19 +411,9 @@ func (w *watcher) processBoardMessage(channel string, e board.Event) error {
 				return nil
 			}
 		}
-		if r != nil && r.Str("board_role") == "worker" && r.Str("board_task_state") == "blocked" && r.Str("board_parent") != "" {
-			t, err := w.board.client.Task(w.board.ctx, id)
-			if err != nil {
-				return err
-			}
-			if t.Message.Channel != channel || t.Message.Deleted || t.Task.State != "blocked" {
-				return nil
-			}
-			return w.notifyParent(t, e.Message.ID)
-		}
 		return w.notifyReply(r, e.Message.ID)
 	}
-	return w.ensureLead(channel, id)
+	return w.ensureConversation(channel, id)
 }
 
 func (w *watcher) processBoardTask(t board.TaskView) error {
@@ -443,18 +433,47 @@ func (w *watcher) processBoardTask(t board.TaskView) error {
 	if r != nil && rollbackPending(r) {
 		return fmt.Errorf("waiting for unpublished tab closure")
 	}
-	// Only an ordinary root can create a Lead. Promotion keeps that
-	// conversation, even when child tasks share its channel.
+	if r != nil && r.Str("board_channel") != t.Message.Channel {
+		return nil
+	}
 	if r == nil && t.WorkerProfile() == "" {
 		return nil
+	}
+	if r != nil && !isTask(r) {
+		// Do not interrupt a turn in the shared checkout. A status update will
+		// re-read this root before switching to a dedicated task workspace.
+		if err := records.Update(r.File, func(cur *records.Record) { cur.SetString("board_task_state", t.Task.State) }); err != nil {
+			return err
+		}
+		if r.Str("board_running") == "true" || deliveryPending(r) || w.uncertain[r.File] {
+			return nil
+		}
+		if r.Str("status") == "active" {
+			if !w.closeWorkspace(r.Str("session_id"), r.Str("window_id")) {
+				return fmt.Errorf("cannot close conversation before task handoff")
+			}
+		}
+		if err := records.Update(r.File, func(cur *records.Record) {
+			clearLease(cur)
+			cur.SetString("status", "closed")
+			cur.SetNull("board_pending_notice")
+			cur.SetNull("board_session")
+		}); err != nil {
+			return err
+		}
+		if t.Task.State == "ready" {
+			cur, err := records.Load(r.File)
+			if err != nil {
+				return err
+			}
+			return errors.Join(w.startOrResumeWorker(t, cur), w.notifyParent(t))
+		}
+		return w.notifyParent(t)
 	}
 	if err := w.syncBoardBinding(t, r); err != nil {
 		return err
 	}
-	if r != nil && r.Str("board_role") == "lead" {
-		return w.processLeadTask(t)
-	}
-	return w.processWorkerTask(t)
+	return errors.Join(w.processWorkerTask(t), w.notifyParent(t))
 }
 
 func (w *watcher) syncBoardBinding(t board.TaskView, r *records.Record) error {
@@ -467,7 +486,7 @@ func (w *watcher) syncBoardBinding(t board.TaskView, r *records.Record) error {
 		r.SetString("board_channel", t.Message.Channel)
 		r.SetString("board_task_id", t.ID())
 		r.SetString("board_task_state", t.Task.State)
-		if hasLocalClaim(r) && !t.Task.HeldBy(leaseOwner(r)) {
+		if hasLocalClaim(r) && (!t.Task.HeldBy(leaseOwner(r)) || t.Task.For != leaseOwner(r).Actor) {
 			r.SetString("board_fencing", "true")
 		}
 		r.SetString("board_cleanup", t.Label("cleanup"))

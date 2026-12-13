@@ -16,6 +16,7 @@ func TestArchiveClosedWorker(t *testing.T) {
 	repo := gitRepo(t)
 	r := workspace(t, a, repo, "archive-closed", "", "")
 	r.SetString("board_thread", "msg_archive")
+	r.SetString("board_task_id", "msg_archive")
 	r.SetString("base", "main")
 	if err := r.Write(); err != nil {
 		t.Fatal(err)
@@ -42,6 +43,7 @@ func TestDeleteRequiresConfirmationAndKeepsBranch(t *testing.T) {
 	r := workspace(t, a, repo, "delete-me", "", "")
 	r.SetString("base", "main")
 	r.SetString("board_thread", "msg_delete")
+	r.SetString("board_task_id", "msg_delete")
 	r.SetString("status", "closed")
 	if err := r.Write(); err != nil {
 		t.Fatal(err)

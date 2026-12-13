@@ -271,7 +271,9 @@ func TestBoardStateChangesTheTabMark(t *testing.T) {
 			a := testApp(t, s)
 			r := sleepy(t, a)
 			r.SetString("board_thread", "msg_thread")
-			r.SetString("board_role", tc.role)
+			if tc.role == "worker" {
+				r.SetString("board_task_id", "msg_thread")
+			}
 			r.SetString("board_task_state", tc.state)
 			r.SetString("created_at", "2020-01-01T00:00:00Z")
 			if err := r.Write(); err != nil {

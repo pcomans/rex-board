@@ -104,7 +104,7 @@ func TestManagedPaneAndShellIdentity(t *testing.T) {
 	}
 	// A discussion releases its slot on idle. Claimed workers retain theirs.
 	clearLease(r)
-	r.SetString("board_role", "lead")
+	r.SetNull("board_task_id")
 	r.SetString("board_task_id", "")
 	r.SetString("board_task_state", "")
 	r.SetString("board_running", "true")
@@ -172,7 +172,7 @@ func TestReloadInvalidAndDisabled(t *testing.T) {
 func TestSameProfileDifferentActorAndQueuedBlockers(t *testing.T) {
 	w, r := testBoardWatcher(t, &standIn{}, 1)
 	defer w.board.Stop()
-	r.SetString("board_role", "lead")
+	r.SetNull("board_task_id")
 	r.SetString("board_profile", "lead-1")
 	clearLease(r)
 	r.SetString("board_running", "true")
@@ -200,7 +200,7 @@ func TestSameProfileDifferentActorAndQueuedBlockers(t *testing.T) {
 	}
 	for _, id := range []string{"one", "two", "one"} {
 		task := board.TaskView{Message: board.Message{ID: id, Labels: map[string]string{"parent": r.Str("board_thread")}}, Task: board.Task{State: "blocked"}}
-		if err := w.notifyParent(task, ""); err != nil {
+		if err := w.notifyParent(task); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -449,7 +449,7 @@ func TestExpiredLeadCannotPublishReplacementTab(t *testing.T) {
 	s := &standIn{answers: map[string]string{"window close -s sid wid": ""}}
 	w, r := testBoardWatcher(t, s, 1)
 	defer w.board.Stop()
-	r.SetString("board_role", "lead")
+	r.SetNull("board_task_id")
 	r.SetString("status", "closed")
 	r.SetString("board_until", "2000-01-01T00:00:00Z")
 	if err := r.Write(); err != nil {
@@ -463,9 +463,9 @@ func TestExpiredLeadCannotPublishReplacementTab(t *testing.T) {
 // Redacted task roots from one hosted CLI 69.0.0 lifecycle. The owner
 // released the task, reclaimed with the same profile, edited role and canceled.
 func TestHostedClaimTransitions(t *testing.T) {
-	const first = `{"id":"msg_running","channel":"work","labels":{"role":"worker"},"task":{"state":"claimed","epoch":1,"claim":{"actor":"claim-before-test","until":"2026-12-12T15:28:53.122Z"}}}`
-	const reclaimed = `{"id":"msg_running","channel":"work","labels":{"role":"worker"},"task":{"state":"claimed","epoch":2,"claim":{"actor":"claim-before-test","until":"2026-12-12T15:28:57.865Z"}}}`
-	const changed = `{"id":"msg_running","channel":"work","labels":{"role":"lead"},"task":{"state":"claimed","epoch":2,"claim":{"actor":"claim-before-test","until":"2026-12-12T15:28:57.865Z"}}}`
+	const first = `{"id":"msg_running","channel":"work","labels":{"role":"worker"},"task":{"state":"claimed","owner":"local","for":"local+rex/one","epoch":1,"claim":{"actor":"local+rex/one","until":"2026-12-12T15:28:53.122Z"}}}`
+	const reclaimed = `{"id":"msg_running","channel":"work","labels":{"role":"worker"},"task":{"state":"claimed","owner":"local","for":"local+rex/one","epoch":2,"claim":{"actor":"local+rex/one","until":"2026-12-12T15:28:57.865Z"}}}`
+	const changed = `{"id":"msg_running","channel":"work","labels":{"role":"lead"},"task":{"state":"claimed","owner":"local","for":"local+rex/one","epoch":2,"claim":{"actor":"local+rex/one","until":"2026-12-12T15:28:57.865Z"}}}`
 	const canceled = `{"id":"msg_running","channel":"work","labels":{"role":"lead"},"task":{"state":"canceled","epoch":2,"claim":null}}`
 	for _, tc := range []struct{ name, before, after string }{
 		{"same profile reclaims", first, reclaimed},
@@ -492,7 +492,7 @@ func TestHostedClaimTransitions(t *testing.T) {
 				t.Fatal("ignored failed Rex close")
 			}
 			cur, _ := records.Read(r.File)
-			if cur.Str("status") != "active" || leaseActive(cur) || w.turnSlotsUsed() != 1 || w.nextProfile("worker") == "worker-1" || !sameLease(cur, leaseOwner(r), r.Str("board_until")) {
+			if cur.Str("status") != "active" || leaseActive(cur) || w.turnSlotsUsed() != 1 || !sameLease(cur, leaseOwner(r), r.Str("board_until")) {
 				t.Fatal("failed close must retain capacity and timer without allowing delivery")
 			}
 			s.answers = map[string]string{"window close -s s9 w9": ""}
@@ -529,7 +529,7 @@ func TestQueuedLeadRechecksPromotion(t *testing.T) {
 	s := &standIn{answers: map[string]string{"ls --json": `{"sessions":[]}`}}
 	w, r := testBoardWatcher(t, s, 1)
 	defer w.board.Stop()
-	if err := w.ensureLead("work", "parent"); err != nil {
+	if err := w.ensureConversation("work", "parent"); err != nil {
 		t.Fatal(err)
 	}
 	var task board.TaskView

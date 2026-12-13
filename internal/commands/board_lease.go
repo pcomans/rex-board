@@ -40,6 +40,7 @@ func leaseActive(r *records.Record) bool {
 
 func clearLease(r *records.Record) {
 	r.SetNull("board_launch")
+	r.SetNull("board_yielded")
 	r.SetNull("board_send_at")
 	r.SetNull("board_claim_actor")
 	r.SetNull("board_claim_epoch")
@@ -92,9 +93,7 @@ func (w *watcher) recordClaim(r *records.Record, t board.TaskView) error {
 		r.SetInt("board_claim_epoch", t.Task.Epoch)
 		r.SetNull("board_fencing")
 		r.SetString("board_until", claim.Until)
-		if r.Str("board_role") == "lead" {
-			r.SetString("board_pending_notice", "true")
-		}
+		r.SetNull("board_yielded")
 		r.SetString("board_reserved", "true")
 	}); err != nil {
 		return err

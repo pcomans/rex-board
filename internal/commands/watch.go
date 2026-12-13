@@ -288,6 +288,10 @@ func (w *watcher) handle(e rex.Event) {
 		}
 		w.resync()
 		w.reconcile(w.readTabs())
+	case "program_resume_changed":
+		if r := w.workspaceOfBlock(e.Session, e.Block); r != nil && w.board != nil && w.board.routed(r) && !r.Has("board_session") {
+			w.captureSession(r, e.Block)
+		}
 	case "program_status_changed":
 		w.agentReported(e.Session, e.Block, e.Status)
 	}
@@ -430,6 +434,7 @@ func (w *watcher) resync() {
 		if name != "" && len(blocks) == 1 {
 			states, ok := w.rex.ProgramStatus(sid, blocks[0])
 			if ok && len(states) == 1 {
+				w.captureSession(r, blocks[0])
 				w.applyBoardStatus(r, blocks[0], states[0])
 			}
 		}
@@ -629,7 +634,7 @@ func (w *watcher) relabel(r *records.Record, slow bool) (renamed bool) {
 		return false // tab was closed outside rex-board, or Rex can't say
 	}
 	dir := r.Str("path")
-	if slow && r.Str("board_role") != "lead" {
+	if slow && (r.Str("board_thread") == "" || isTask(r)) {
 		commit, branch, _ := git.Head(dir)
 		if branch == "" {
 			branch = r.Str("branch")

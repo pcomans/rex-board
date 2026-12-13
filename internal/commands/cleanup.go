@@ -157,7 +157,7 @@ func checkoutDigest(dir string) ([sha256.Size]byte, error) {
 
 func (a *App) boundCheckout(r *records.Record) bool {
 	repo, name, dir := r.Str("repo"), r.Str("name"), r.Str("path")
-	if r.Str("board_thread") == "" || r.Str("board_role") == "lead" || repo == "" || name == "" || name == "." || name == ".." || filepath.Base(name) != name || dir != filepath.Join(a.ws, a.repoKey(repo), name) {
+	if r.Str("board_thread") == "" || !isTask(r) || repo == "" || name == "" || name == "." || name == ".." || filepath.Base(name) != name || dir != filepath.Join(a.ws, a.repoKey(repo), name) {
 		return false
 	}
 	root, err := filepath.EvalSymlinks(a.ws)

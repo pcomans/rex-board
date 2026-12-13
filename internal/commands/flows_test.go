@@ -294,4 +294,14 @@ func TestSnapshotKeepsAPaneThatCantAnswer(t *testing.T) {
 		b, _ := json.Marshal(got)
 		t.Errorf("snapshot = %s, %v, %v", b, ok, err)
 	}
+
+	r := workspace(t, a, gitRepo(t), "managed", "s1", "w1")
+	r.SetString("board_thread", "msg_one")
+	if err := r.Write(); err != nil {
+		t.Fatal(err)
+	}
+	a.Snapshot()
+	if got, ok, err := readPanes(a.snapshot()); err != nil || !ok || len(got.Panes) != 0 {
+		t.Fatal("generic revive retained a managed pane")
+	}
 }

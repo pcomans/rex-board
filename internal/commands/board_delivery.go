@@ -51,6 +51,7 @@ func (w *watcher) sendBoardPrompt(r *records.Record, bid string) error {
 		text += "\r"
 		cur.SetString("board_block", bid)
 		cur.SetString("board_send_at", at)
+		cur.SetNull("board_yielded")
 		cur.SetString("board_reserved", "true")
 		cur.SetString("board_need_prompt", "false")
 		consumeNotices(cur)
@@ -78,47 +79,35 @@ func (w *watcher) sendBoardPrompt(r *records.Record, bid string) error {
 
 // A listing describes a state, not a new request for attention. Remember the
 // transition per child on the parent even after the pending wake is consumed.
-// A later claim has its own epoch. Replies are independent of task changes.
-func (w *watcher) notifyParent(t board.TaskView, reply string) error {
-	parent, err := w.bindingByThread(t.Label("parent"))
-	if err != nil {
-		return err
-	}
-	if parent == nil || parent.Str("board_role") != "lead" || terminalTaskState(parent.Str("board_task_state")) {
+// Several changes during a turn coalesce to the latest state per child.
+func (w *watcher) notifyParent(t board.TaskView) error {
+	id := t.Label("parent")
+	if id == "" || id == t.ID() {
 		return nil
+	}
+	parent, err := w.bindingByThread(id)
+	if err != nil || parent == nil || parent.Str("status") == "deleted" || terminalTaskState(parent.Str("board_task_state")) {
+		return err
 	}
 	key := "board_child_state_" + t.ID()
-	replyKey := "board_child_reply_" + t.ID()
-	if t.Task.State != "blocked" && t.Task.State != "failed" && t.Task.State != "canceled" {
-		if !parent.Has(key) {
-			return nil
-		}
-		return records.Update(parent.File, func(cur *records.Record) { cur.SetNull(key) })
-	}
 	transition := fmt.Sprintf("%s/%d", t.Task.State, t.Task.Epoch)
-	if (reply == "" && parent.Str(key) == transition) || (reply != "" && parent.Str(replyKey) == reply) {
-		if parent.Str("board_pending_notice") == "true" {
-			return w.dispatchNotice(parent)
+	if parent.Str(key) != transition {
+		if err := records.Update(parent.File, func(cur *records.Record) {
+			cur.SetString(key, transition)
+			cur.SetString("board_pending_notice", "true")
+			pending := strings.Fields(cur.Str("board_child_notice"))
+			if !slices.Contains(pending, t.ID()) {
+				cur.SetString("board_child_notice", strings.Join(append(pending, t.ID()), " "))
+			}
+			parent = cur
+		}); err != nil {
+			return err
 		}
-		return nil
 	}
-	// Persist the reason and the pending wake together. If dispatch fails,
-	// replay can retry the pending wake without creating a second one.
-	if err := records.Update(parent.File, func(cur *records.Record) {
-		parent = cur
-		cur.SetString(key, transition)
-		cur.SetString("board_pending_notice", "true")
-		if reply != "" {
-			cur.SetString(replyKey, reply)
-		}
-		pending := strings.Fields(cur.Str("board_child_notice"))
-		if !slices.Contains(pending, t.ID()) {
-			cur.SetString("board_child_notice", strings.Join(append(pending, t.ID()), " "))
-		}
-	}); err != nil {
-		return err
+	if parent.Str("board_pending_notice") == "true" {
+		return w.dispatchNotice(parent)
 	}
-	return w.dispatchNotice(parent)
+	return nil
 }
 
 func (w *watcher) notifyReply(r *records.Record, reply string) error {
@@ -148,37 +137,24 @@ func (w *watcher) dispatchNotice(r *records.Record) error {
 	if r.Str("status") == "deleted" || terminalTaskState(r.Str("board_task_state")) || rollbackPending(r) || deliveryPending(r) {
 		return nil
 	}
-	if r.Str("board_role") == "lead" {
-		return w.dispatchLead(r)
+	if !isTask(r) {
+		return w.dispatchConversation(r)
 	}
 	_, turn, err := w.board.currentExecution(r)
 	if err != nil {
 		return err
 	}
 	if turn != ownedTurn {
-		parent, err := w.bindingByThread(r.Str("board_parent"))
-		if err != nil {
-			return err
-		}
-		if r.Str("board_role") == "worker" && parent != nil && parent.Str("board_role") == "lead" {
-			if err := w.notifyReply(parent, ""); err != nil {
-				return err
-			}
-			return records.Update(r.File, func(r *records.Record) { r.SetString("board_pending_notice", "false") })
-		}
-		return nil // fenced until a ready transition and fresh claim
+		return nil
 	}
 	return w.wakeBinding(r)
 }
 
 func (w *watcher) wakeBinding(r *records.Record) error {
-	// A Lead claims the integration turn before it wakes. Its reservation
-	// belongs to this turn. Worker reservations are handled by openWorker.
-	claimedLead := r.Str("board_role") == "lead" && hasLocalClaim(r)
 	if r.Str("status") == "pending" {
 		return nil
 	}
-	if deliveryPending(r) || r.Str("board_running") == "true" || (!claimedLead && r.Str("board_reserved") == "true") {
+	if deliveryPending(r) || r.Str("board_running") == "true" || r.Str("board_reserved") == "true" {
 		return nil
 	}
 	if !holdsBoardSlot(r) && w.turnSlotsUsed() >= w.board.config.MaxActive {

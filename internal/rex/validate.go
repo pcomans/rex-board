@@ -190,6 +190,10 @@ func parseSessionEvent(p json.RawMessage) (Event, eventOutcome) {
 		if _, err := decodeRequired(in.Payload, &b, "block_id", "name"); err != nil {
 			return e, eventInvalid
 		}
+		if b.Name == "program_resume_changed" {
+			e.Type, e.Block = b.Name, b.BlockID
+			return e, eventOK
+		}
 		if b.Name != "program_status_changed" {
 			return Event{Type: b.Name}, eventUnknown
 		}

@@ -71,7 +71,7 @@ func (a *App) openManagedWindow(r *records.Record, repo, label, name, dir string
 }
 
 func sameLaunchBinding(before, cur *records.Record) bool {
-	for _, key := range []string{"status", "board_identity", "board_thread", "board_task_id", "board_role", "board_claim_actor", "board_claim_epoch", "session_id", "window_id", "board_launch"} {
+	for _, key := range []string{"status", "board_identity", "board_thread", "board_task_id", "board_profile", "board_claim_actor", "board_claim_epoch", "session_id", "window_id", "board_launch"} {
 		if before.Str(key) != cur.Str(key) {
 			return false
 		}
@@ -80,7 +80,7 @@ func sameLaunchBinding(before, cur *records.Record) bool {
 }
 
 func launchAuthorized(r *records.Record) bool {
-	if r.Str("board_role") == "worker" || hasLocalClaim(r) {
+	if isTask(r) || hasLocalClaim(r) {
 		return leaseActive(r)
 	}
 	return true
@@ -137,16 +137,18 @@ func setManagedTab(cur *records.Record, sid, wid string, resume bool) {
 	cur.SetNull("archived_at")
 	cur.SetNull("board_block")
 	cur.SetNull("board_status_at")
+	cur.SetNull("board_yielded")
 	cur.SetNull("board_turn_at")
 	cur.SetString("board_running", fmt.Sprint(!resume))
 	cur.SetString("board_reserved", fmt.Sprint(resume))
 	cur.SetString("board_need_prompt", fmt.Sprint(resume))
 	cur.SetNull("board_need_resume")
 	cur.SetNull("board_fresh")
-	if cur.Str("board_role") == "worker" {
+	if isTask(cur) {
 		cur.SetString("last_active", epoch.Now())
 	}
 	if !resume {
+		cur.SetNull("board_session")
 		markTurnStarted(cur)
 		consumeNotices(cur)
 	}

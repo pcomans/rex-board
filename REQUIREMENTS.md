@@ -53,7 +53,7 @@ Configuration must support:
 - configured agent CLIs and their real start/resume commands;
 - a fixed maximum simultaneous active agent/turn budget;
 - bounded claim lease and renewal durations;
-- one shared default agent for Leads, workers and reviewers, with optional per-task agent overrides.
+- one shared default agent for conversations and tasks, with optional per-task agent overrides.
 
 There must be no implicit permission to watch or write arbitrary Board channels:
 
@@ -85,58 +85,27 @@ Board is an event source in the existing Rex watcher, alongside Rex events and r
 
 On first connection, persist Board’s current channel cursor and start the tail there. Never import historical discussions. On restart use the saved checkpoint, including for posts made during downtime. Reconcile current tasks on every connection while buffering later events. Task snapshots must not advance the live checkpoint. Replay must not duplicate stored bindings or turns.
 
-Startup and reconnects must not recreate Leads for stale terminal children whose parent has no existing local binding. A directly assigned task with no existing responsible Lead does not cause a new Lead or parent task to be invented.
+Startup skips historical discussions. Child events can wake an existing bound parent but cannot create one.
 
-## 5. Conversation-first intake
+## 5. Conversations and session identity
 
-Each exact configured channel has one Rex control session. Every eligible root receives its own persistent Lead conversation, control folder, and window within that channel’s session. Workers and reviewers remain grouped by repository.
+Open a separate tab per ordinary thread in the existing project checkout. Group tabs by repository. The conversation sees local changes and project instructions. Direct edits to assigned tasks in dedicated worktrees.
 
-Leads coordinate through replies in configured Board threads using full actor handles. A message in a Lead’s thread wakes that thread’s conversation. Coordination never requires shared folders, local IPC, or an unbounded Board tail.
+Keep the conversation open across milestones. Reply through the inherited Board profile. Suppress self-replies by full actor identity. Listen only on subscribed channels.
 
-- A normal question is answered in the same Board thread.
-- It needs no task claim, coding worktree, or completion transition.
-- The Lead uses the Board CLI and its assigned agent profile to post the answer in the thread.
-- Later relevant replies wake the same Lead conversation.
-- The Lead tab remains available for the durable conversation, rather than being archived merely because a response completed.
+Bind the exact agent session ID to the Board root when the harness reports it. Resume only that session. If unavailable, start fresh and read the entire Board thread. Generic pane revival must skip managed tabs.
 
-A normal question is not forcibly turned into a coding task. Directly created tasks still follow the task dispatcher without requiring a duplicate discussion or agent-created wrapper task.
+## 6. Delegation and task conversion
 
-A new worker requires a native Board assignment to a unique local `rex/<name>` profile. Match the full actor before claiming by exact ID. Ignore unassigned backlog and legacy role labels. An existing Lead retains its unassigned parent on promotion.
+Any agent may assign work with `--for rex/<unique-name>`. Every dispatched task has its own worktree. Check the current full assignment before execution. Unassigned tasks stay untouched. Channel names and role labels have no dispatch semantics.
 
-## 6. Promoting work and the Lead role
+Use the Rex label `parent=<root-id>` to notify an existing conversation or task privately of child state changes. Coalesce changes per child while busy, retain distinct children and suppress replay of the same state and epoch. Use Board dependencies for prerequisites. A formal milestone can be a separate task.
 
-For an implementation request in an existing conversation, the Lead promotes the **same original thread in place**:
-
-```sh
-vercel board tasks create <existing-thread-id>
-```
-
-Its text, identity, and conversation history remain intact. The Lead must not create a duplicate parent to replace the conversation.
-
-The Lead runs in a dedicated control workspace, not the target code worktree.
-
-The Lead is responsible for:
-
-- Understanding the whole thread and clarifying the request when necessary.
-- Creating small, executable Board tasks.
-- Assigning each worker with `--for rex/<unique-name>` in the current channel and specifying parent and repository labels as appropriate.
-- Sequencing tasks with Board `needs` dependencies.
-- Arranging an independent reviewer or integration check when warranted.
-- Answering worker questions and handing owner decisions to a person.
-- Verifying task results and evidence before completing its parent task.
-- Summarizing the result in the Board thread.
-
-The Lead is not responsible for local worker scheduling, lease repair, worktree naming, or language-model-managed distributed locking. Those are deterministic dispatcher responsibilities.
-
-The parent task is initially planned and then waits on its children using `needs`. The Lead does not actively idle/poll Board to wait for them.
-
-The parent becomes eligible for its final integration/check phase only once prerequisites complete. That phase must inspect every child result, verify evidence, and create a review/fix task with `needs` where appropriate. **Children having completed is not itself proof of correctness.** Only after that verification may the Lead summarize and complete the parent.
-
-When the parent completes or is canceled, its Lead tab closes safely. Ordinary, non-task conversations keep their `●` Lead tab.
+When a discussion becomes a task, finish its running turn first. Close its own tab and discard the private session binding. Start a fresh assigned session in a dedicated worktree only when eligible. Preserve the full Board history.
 
 ## 7. Dispatcher-owned execution leases
 
-The local dispatcher—not the Lead or worker model—claims and renews tasks.
+The local dispatcher claims and renews tasks.
 
 - Select an eligible task and claim that exact opaque ID, not an unrelated first-ready task.
 - Reread the authoritative task before resuming a stored affiliation.
@@ -152,9 +121,9 @@ Agents do not claim or renew their own task. They report, block, complete, or fa
 
 The dispatcher enforces a configurable `maxActiveAgents`/active-turn budget. Hundreds of dormant Board tasks and bindings are allowed; only the budgeted number may have running managed agents or reserved execution capacity.
 
-There is one authority per configured machine, guarded by the background process lock. Lead planning, Lead integration turns, workers, and reviewers share this budget.
+One kernel-locked dispatcher enforces a shared budget across all turns.
 
-An idle claimed agent still consumes its slot. Finishing a model turn does not free execution capacity; releasing/blocking/settling the task and stopping its agent does.
+Idle alone cannot release a claimed slot. A confirmed end of turn frees capacity while the claim continues to renew. A wake must obtain capacity again. This allows a parent task to wait for a child even at a limit of one.
 
 Before claiming new work, rex-board must reconcile known reservations and real Rex processes. A crashed or stale Board lease must not lead to more live agents than the budget. If capacity cannot be inferred safely, the dispatcher stops dispatching rather than risk a burst.
 
@@ -162,7 +131,7 @@ Excess ready tasks remain ready on Board, with no active claim, agent, or new co
 
 ## 8. Durable task affinity, sticky sessions, and safe recovery
 
-Each coding task has a durable worktree and preferred agent conversation.
+Each dispatched task has a durable worktree and preferred agent conversation.
 
 - A worktree is created once for a task and is not recycled for unrelated work.
 - The same preferred agent conversation is reused whenever it remains recoverable.
@@ -188,7 +157,7 @@ After `blocked`, `released`, claim loss, cancellation, failure, or unsafe/unknow
 
 When a person answers a blocked question:
 
-- The responsible Lead/owner reads the task thread and responds there.
+- The responsible task manager reads the task thread and responds there.
 - The appropriate owner unblocks the task; an unblocked task returns to `ready`.
 - The dispatcher claims that exact task again before work resumes.
 - The next agent reads the complete thread, including replies written while it was stopped.
@@ -215,7 +184,7 @@ A worker must:
 
 A task must not allocate another repository based on untrusted free-form task text or broad filesystem inspection.
 
-No two independently planned tasks that need to modify the same files should cause divergent concurrent edits. The Lead must decompose work into small independent tasks and use dependencies where one result is needed by another.
+Schedule conflicting edits with dependencies when one task needs another’s result.
 
 ### 9.2 Review and integration workers
 
@@ -236,12 +205,12 @@ Board has native mechanisms for distinct kinds of communication.
 
 | Situation | Required behavior |
 | --- | --- |
-| Ordinary user question | Persistent Lead conversation; reply in the thread; no task required. |
+| Ordinary user question | Persistent conversation; reply in the thread; no task required. |
 | Worker needs input while executing | Ask in the task thread, then `tasks block <id> --kind needs_input`. Stop that claim's work. |
-| Lead can respond to a worker | Read the worker thread, answer concretely, and unblock only the worker task it owns/manages. |
-| Human owner must choose an option or grant approval | Block the existing worker with `--kind awaiting_approval`. Ask the owner in the original Lead conversation. Record the answer on the child and unblock it when resolved. |
+| A parent agent can respond to a worker | Read the worker thread, answer concretely, and unblock only the worker task it owns/manages. |
+| Human owner must choose an option or grant approval | Block the existing worker with `--kind awaiting_approval`. Ask the owner in the original conversation. Record the answer on the child and unblock it when resolved. |
 
-A worker question is not a new shadow queue, a duplicate parent, or an invite to continue editing after blocking. A direct task with no responsible parent remains owned by its Board owner; rex-board does not invent an unsolicited Lead actor for it.
+After blocking, stop editing. A direct task can rely on its owner without a coordinating thread.
 
 Rex must leave action authorization and shell command composition to the agent, its harness, repository and user instructions. Shared prompts must neither grant nor deny permission based on the message channel.
 
@@ -252,7 +221,7 @@ Automation supports multiple configured agents rather than being an fx-only prod
 Agent wiring must include:
 
 - the working directory/worktree;
-- task or Lead identity;
+- task or conversation identity;
 - Board URL, team, and assigned actor profile;
 - all initial instructions required to read, report, and settle work correctly;
 - safe follow-up delivery and session recovery for the selected agent.
@@ -267,11 +236,11 @@ The Rex tab prefix describes the Board lifecycle, not a generic fork icon or the
 
 | Prefix | Meaning |
 | --- | --- |
-| `●` | Persistent Lead/control conversation |
+| `●` | Persistent conversation |
 | `▷` | Ready task with an existing paused/available binding, but no active owned claim |
 | `▶` | Active owned task claim; the dispatcher is responsible for its continuous execution |
 | `⏸` | Waiting on other Board tasks |
-| `⚠` | Blocked and needs a person/Lead |
+| `⚠` | Blocked and needs input |
 | `✓` | Completed successfully |
 | `✕` | Failed |
 | `■` | Canceled |
@@ -301,7 +270,7 @@ On worker success:
 1. The agent posts meaningful results/evidence and calls `tasks complete`.
 2. The dispatcher verifies authoritative completion.
 3. It stops executing that worker and performs the normal safe archive flow.
-4. The Lead/parent is notified through Board, not a local substitute completion flag.
+4. Rex forwards Board state changes to the existing parent when linked.
 
 Safe archival must preserve user work:
 
@@ -375,7 +344,7 @@ Coding agents under test must be real coding agents. **Do not create dummy codin
 
 A passing ordinary smoke must verify:
 
-- A normal Lead question creates its `●` tab and answers in the Board thread.
+- A normal question creates its `●` tab and answers in the Board thread.
 - No coding worktree or task claim is created for the ordinary answer.
 - A later relevant reply wakes the same preferred conversation.
 - A direct coding task is claimed by the dispatcher, opened in Rex, assigned an isolated worktree, and displays `▶`.
@@ -384,15 +353,15 @@ A passing ordinary smoke must verify:
 
 A passing full workflow must verify the real, observed sequence:
 
-1. A new ordinary post after subscription opens a persistent Lead. Both children use distinct native assignments in that same channel.
-2. The Lead creates exactly the intended small implementation and independent review tasks.
-3. The original thread is promoted into the parent with `needs`; no duplicate parent exists.
+1. An ordinary post opens a persistent conversation. Both children use distinct assignments in the same channel.
+2. The coordinating agent creates the requested implementation and independent review tasks.
+3. The original thread stays ordinary without a claim or worktree.
 4. The dispatcher respects the active concurrency budget while allocating agents and worktrees.
 5. The implementation worker creates real repository evidence in its own branch and completes its Board task.
 6. `source_task` plus `needs` makes the reviewer wait, then gives it a distinct checkout containing that exact implementation commit.
 7. The reviewer verifies those actual artifacts, reports its result, and completes its task.
-8. The parent becomes eligible for the final Lead/check turn, is claimed under the correct actor, inspects results, and completes only after review succeeds.
-9. Completion closes/archives the managed resources safely and preserves the implementation branches.
+8. The conversation receives child updates, checks the results and replies under its own profile.
+9. Both task worktrees archive safely. Their branches and the standing conversation remain.
 10. Board web UI, Rex labels, Board task state, and local bindings agree with the observed lifecycle, without a duplicate queue.
 
 Additional targeted tests must cover:
@@ -406,9 +375,9 @@ Additional targeted tests must cover:
 - source-branch inheritance through real git evidence;
 - completion-to-archive with a real active worktree;
 - restored conversations after crashes and persistence of pending Board mappings through workspace-setup failure;
-- claim-reserved concurrency, including idle held claims and real-process accounting;
+- capacity across active turns, yielded claims, uncertain delivery and pending launches,
 - blocked tasks stopping delivery and re-claim/resume from authoritative state;
-- source-handle/lead-actor identity under configured Board profiles;
+- actor identity under configured Board profiles,
 - cleanup declining, accepting, unsafe-path rejection, and confirmation-time revalidation;
 - shutdown with no tails, test agents, temporary repositories, or unwanted Rex sessions left behind.
 

@@ -196,6 +196,13 @@ func (a *App) snapshotOnce(t *tabs) {
 		return
 	}
 	list := a.loadAgents()
+	// Only the Board watcher can verify assignments and restore managed tabs.
+	managed := make(map[[2]string]bool)
+	for _, r := range a.active() {
+		if r.Has("board_thread") {
+			managed[[2]string{r.Str("session_id"), r.Str("window_id")}] = true
+		}
+	}
 	var panes []pane
 	for _, s := range sessions {
 		if !sessionSaved(s.Label) {
@@ -208,6 +215,9 @@ func (a *App) snapshotOnce(t *tabs) {
 			return
 		}
 		for _, w := range view.Windows {
+			if managed[[2]string{s.ID, w.ID}] {
+				continue
+			}
 			for _, l := range w.Layers {
 				if l.Kind != "tiled" {
 					continue
