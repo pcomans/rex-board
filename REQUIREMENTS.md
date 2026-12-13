@@ -30,7 +30,7 @@ Board is the authoritative work system.
 A local binding contains machine-specific implementation details only:
 
 - Board root/thread ID and task ID;
-- task role, parent, and responsible actor;
+- task assignment, parent, and responsible actor;
 - repository, worktree path, branch, and default-base branch;
 - agent name, preferred conversation, Rex session/window/block IDs;
 - owned claim actor and lease information;
@@ -48,7 +48,7 @@ Configuration must support:
 
 - an exact Board API URL;
 - the Vercel team scope, with the native `VERCEL_ORG_ID` mechanism supplied to agents;
-- exact configured channels and their roles;
+- exact subscribed channels and their repository mappings;
 - explicit repository routing;
 - configured agent CLIs and their real start/resume commands;
 - a fixed maximum simultaneous active agent/turn budget;
@@ -60,7 +60,7 @@ There must be no implicit permission to watch or write arbitrary Board channels:
 - A configured channel is an exact allowlist entry, not a prefix, glob, or "all channels" wildcard.
 - Repository-name/channel mapping is local configuration, not Board work state.
 - Repository labels identify only registered repositories unless the exact path is pinned in trusted local configuration.
-- An unknown channel, repository, role, or unverified remote response must not cause a broader fallback read or an agent launch.
+- An unknown channel, repository, assignment, or unverified remote response must not cause a broader fallback read or an agent launch.
 - Missing Board configuration disables Board automation. Setup and smoke tools must not silently connect to other local projects, default teams, or production channels.
 
 The product and tests must never access excluded or unconfigured channels.
@@ -83,24 +83,13 @@ Board is an event source in the existing Rex watcher, alongside Rex events and r
 
 ### 4.1 Startup and reconciliation
 
-A Read cursor obtained after a channel snapshot is newer than that snapshot. Tailing it does not replay the roots just read.
-
-Consequently startup must reconcile **both**:
-
-1. Current roots for ordinary Lead conversations.
-2. Current task state for worker, parent, and decision tasks.
-
-Opening the tail after the snapshot cursor must buffer later events while reconciliation finishes. Ordinary-root snapshots and task snapshots must not advance a later live-event checkpoint, and replay must not duplicate stored bindings or turns.
-
-A post made before the watcher starts must be picked up just as reliably as a post made afterward.
+On first connection, persist Board’s current channel cursor and start the tail there. Never import historical discussions. On restart use the saved checkpoint, including for posts made during downtime. Reconcile current tasks on every connection while buffering later events. Task snapshots must not advance the live checkpoint. Replay must not duplicate stored bindings or turns.
 
 Startup and reconnects must not recreate Leads for stale terminal children whose parent has no existing local binding. A directly assigned task with no existing responsible Lead does not cause a new Lead or parent task to be invented.
 
 ## 5. Conversation-first intake
 
-A configured Lead channel is task-only for code execution, not for ordinary conversation.
-
-Each configured Lead channel has one Rex control session. Every eligible root receives its own persistent Lead conversation, control folder, and window within that channel’s session. Workers and reviewers remain grouped by repository.
+Each exact configured channel has one Rex control session. Every eligible root receives its own persistent Lead conversation, control folder, and window within that channel’s session. Workers and reviewers remain grouped by repository.
 
 Leads coordinate through replies in configured Board threads using full actor handles. A message in a Lead’s thread wakes that thread’s conversation. Coordination never requires shared folders, local IPC, or an unbounded Board tail.
 
@@ -112,7 +101,7 @@ Leads coordinate through replies in configured Board threads using full actor ha
 
 A normal question is not forcibly turned into a coding task. Directly created tasks still follow the task dispatcher without requiring a duplicate discussion or agent-created wrapper task.
 
-A task whose target channel role is `worker` executes as a worker task. An ordinary discussion in a worker-only channel is not itself permission to modify a repository.
+A new worker requires a native Board assignment to a unique local `rex/<name>` profile. Match the full actor before claiming by exact ID. Ignore unassigned backlog and legacy role labels. An existing Lead retains its unassigned parent on promotion.
 
 ## 6. Promoting work and the Lead role
 
@@ -130,7 +119,7 @@ The Lead is responsible for:
 
 - Understanding the whole thread and clarifying the request when necessary.
 - Creating small, executable Board tasks.
-- Assigning explicit repository, parent, role, and responsible-Lead labels as appropriate.
+- Assigning each worker with `--for rex/<unique-name>` in the current channel and specifying parent and repository labels as appropriate.
 - Sequencing tasks with Board `needs` dependencies.
 - Arranging an independent reviewer or integration check when warranted.
 - Answering worker questions and handing owner decisions to a person.
@@ -250,13 +239,7 @@ Board has native mechanisms for distinct kinds of communication.
 | Ordinary user question | Persistent Lead conversation; reply in the thread; no task required. |
 | Worker needs input while executing | Ask in the task thread, then `tasks block <id> --kind needs_input`. Stop that claim's work. |
 | Lead can respond to a worker | Read the worker thread, answer concretely, and unblock only the worker task it owns/manages. |
-| Human owner must choose an option or grant approval | Create a separate decision task, mark it blocked with `--kind awaiting_approval`, and await the person. |
-
-For an owner decision, after the person answers:
-
-1. The responsible Lead records the answer as the decision task's result.
-2. The Lead completes the decision task under the decision workflow.
-3. Required follow-up work proceeds only after its Board prerequisites allow it.
+| Human owner must choose an option or grant approval | Block the existing worker with `--kind awaiting_approval`. Ask the owner in the original Lead conversation. Record the answer on the child and unblock it when resolved. |
 
 A worker question is not a new shadow queue, a duplicate parent, or an invite to continue editing after blocking. A direct task with no responsible parent remains owned by its Board owner; rex-board does not invent an unsolicited Lead actor for it.
 
@@ -401,7 +384,7 @@ A passing ordinary smoke must verify:
 
 A passing full workflow must verify the real, observed sequence:
 
-1. A parent exists **before** its watcher starts and still creates its persistent Lead.
+1. A new ordinary post after subscription opens a persistent Lead. Both children use distinct native assignments in that same channel.
 2. The Lead creates exactly the intended small implementation and independent review tasks.
 3. The original thread is promoted into the parent with `needs`; no duplicate parent exists.
 4. The dispatcher respects the active concurrency budget while allocating agents and worktrees.
@@ -414,7 +397,7 @@ A passing full workflow must verify the real, observed sequence:
 
 Additional targeted tests must cover:
 
-- startup message replay, including messages posted before a watcher starts;
+- startup message replay, including messages posted during downtime after the first checkpoint;
 - missing/deleted/unknown records and other actors' claims;
 - stale terminal children not recreating old parents;
 - durable per-channel cursors and failed-event replay;

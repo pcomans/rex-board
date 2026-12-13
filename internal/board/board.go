@@ -107,7 +107,6 @@ func (t TaskView) Label(name string) string { return t.Message.Labels[name] }
 // rest of a team's Board.
 type Route struct {
 	Channel string `json:"channel"`
-	Role    string `json:"role"` // lead, worker, or decision
 	Repo    string `json:"repo,omitempty"`
 }
 
@@ -172,11 +171,6 @@ func (c Config) Validate() error {
 	}
 	seen := map[string]bool{}
 	for _, r := range c.Routes {
-		switch r.Role {
-		case "lead", "worker", "decision":
-		default:
-			return fmt.Errorf("Board config: channel %q role must be lead, worker, or decision", r.Channel)
-		}
 		if r.Channel == "" || strings.HasPrefix(r.Channel, "#") || strings.HasPrefix(r.Channel, "-") || strings.HasSuffix(r.Channel, "/") || strings.ContainsAny(r.Channel, " \t\r\n*?[]") {
 			return fmt.Errorf("Board config: channel %q must be one exact channel path", r.Channel)
 		}
@@ -212,13 +206,14 @@ func (c Config) PinnedRepoPath(repo string) bool {
 	return false
 }
 
-// Role is a task's explicit role label, or its channel default.
-func (c Config) Role(t TaskView) string {
-	if r := t.Label("role"); r != "" {
-		return r
+// WorkerProfile returns the exact Board assignment under the owner's
+// rex namespace. Pooled tasks and assignments to other agents stay put.
+func (t TaskView) WorkerProfile() string {
+	profile, ok := strings.CutPrefix(t.Task.For, t.Task.Owner+"+")
+	if !ok || t.Task.Owner == "" || !strings.HasPrefix(profile, "rex/") || len(profile) == len("rex/") {
+		return ""
 	}
-	r, _ := c.RouteFor(t.Message.Channel)
-	return r.Role
+	return profile
 }
 
 // Repo is a task's repo label, channel mapping, then configured default.

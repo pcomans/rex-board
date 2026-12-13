@@ -75,7 +75,7 @@ func (w *watcher) nextProfile(role string) string {
 	return ""
 }
 
-func (w *watcher) ensureLead(channel, threadID, taskID string) error {
+func (w *watcher) ensureLead(channel, threadID string) error {
 	if r, err := w.bindingByThread(threadID); err != nil {
 		return err
 	} else if r != nil {
@@ -105,7 +105,6 @@ func (w *watcher) ensureLead(channel, threadID, taskID string) error {
 	r.SetString("path", filepath.Join(control, name))
 	r.SetString("agent", agent)
 	r.SetString("board_thread", threadID)
-	r.SetString("board_task_id", taskID)
 	r.SetString("board_role", "lead")
 	r.SetString("board_profile", w.nextProfile("lead"))
 	r.SetString("status", "pending")
@@ -133,7 +132,7 @@ func (w *watcher) openLead(r *records.Record, resume bool) error {
 	}
 	name := r.Str("agent")
 	command := agents.Words(w.agent(name).Start)
-	prompt := leadPrompt(w.board.config, r.Str("board_thread"), r.Str("board_task_id"))
+	prompt := leadPrompt(r.Str("board_channel"), r.Str("board_thread"), r.Str("board_task_id"))
 	if resume {
 		command = agents.Words(w.agent(name).ResumeCommand(""))
 	}
@@ -141,7 +140,7 @@ func (w *watcher) openLead(r *records.Record, resume bool) error {
 		return fmt.Errorf("Lead %s has no start/resume command", name)
 	}
 	if !resume {
-		if r.Str("board_decision_notice") != "" {
+		if r.Str("board_child_notice") != "" {
 			prompt += "\n" + boardWakePrompt(r)
 		}
 		command = append(command, prompt)
@@ -220,8 +219,8 @@ func (w *watcher) processWorkerTask(t board.TaskView) error {
 	}
 	// Board makes the parent ready after its last prerequisite. Waking it
 	// on each success can start an integration turn before it has a claim.
-	if t.Label("parent") != "" && (t.Task.State == "blocked" || t.Task.State == "failed" || t.Task.State == "canceled") {
-		return errors.Join(err, w.notifyParent(t, "", false))
+	if t.Label("parent") != "" {
+		return errors.Join(err, w.notifyParent(t, ""))
 	}
 	return err
 }
@@ -234,6 +233,28 @@ func (w *watcher) startOrResumeWorker(t board.TaskView, r *records.Record) error
 	}
 	if r != nil && (r.Str("board_running") == "true" || r.Str("board_reserved") == "true") {
 		return nil
+	}
+	profile := t.WorkerProfile()
+	if profile == "" {
+		return nil
+	}
+	if r == nil || r.Str("board_profile") != profile {
+		actor, err := w.board.client.Actor(w.board.ctx, profile)
+		if err != nil {
+			return err
+		}
+		if actor != t.Task.For {
+			return nil
+		}
+		if r != nil {
+			if hasLocalClaim(r) || r.Str("status") == "active" {
+				return nil
+			}
+			if err := records.Update(r.File, func(cur *records.Record) { cur.SetString("board_profile", profile) }); err != nil {
+				return err
+			}
+			r.SetString("board_profile", profile)
+		}
 	}
 	if r == nil {
 		repoName := w.board.config.Repo(t)
@@ -263,7 +284,7 @@ func (w *watcher) startOrResumeWorker(t board.TaskView, r *records.Record) error
 		r.SetString("board_thread", t.ID())
 		r.SetString("board_task_id", t.ID())
 		r.SetString("board_role", "worker")
-		r.SetString("board_profile", w.nextProfile("worker"))
+		r.SetString("board_profile", profile)
 		r.SetString("board_parent", t.Label("parent"))
 		r.SetString("status", "pending")
 		r.SetString("created_at", epoch.Now())
@@ -355,10 +376,7 @@ func (w *watcher) processLeadTask(t board.TaskView) error {
 		return err
 	}
 	if r == nil {
-		if t.Task.State == "claimed" || t.Task.State == "completed" || t.Task.State == "canceled" {
-			return nil // never adopt another actor's claim or recover into a terminal parent
-		}
-		return w.ensureLead(t.Message.Channel, t.ID(), t.ID())
+		return nil
 	}
 	if r.Str("board_claim_actor") != "" && t.Task.State != "claimed" {
 		if err := w.closeLead(r); err != nil {

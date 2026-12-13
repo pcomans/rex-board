@@ -22,7 +22,6 @@ func TestExecutionPolicy(t *testing.T) {
 	task := board.TaskView{Message: board.Message{ID: r.Str("board_thread"), Channel: "work"}}
 	for _, role := range []string{"worker", "lead"} {
 		r.SetString("board_role", role)
-		w.board.config.Routes[0].Role = role
 		for _, tc := range []struct {
 			state        string
 			worker, lead execution
@@ -35,6 +34,11 @@ func TestExecutionPolicy(t *testing.T) {
 			r.SetNull("board_task_id")
 			task.Task = board.Task{State: tc.state}
 			want := tc.worker
+			if role == "worker" {
+				task.Task.Owner = "local"
+				task.Task.For = "local+rex/one"
+				r.SetString("board_profile", "rex/one")
+			}
 			if role == "lead" {
 				want = tc.lead
 			}
@@ -57,7 +61,7 @@ func TestExecutionPolicy(t *testing.T) {
 			func(v *board.TaskView) { v.Message.Channel = "work/other" },
 			func(v *board.TaskView) { v.Message.ID = "other" },
 			func(v *board.TaskView) { v.Message.Deleted = true },
-			func(v *board.TaskView) { v.Message.Labels = map[string]string{"role": "decision"} },
+			func(v *board.TaskView) { v.Task.For = "other+rex/elsewhere" },
 		} {
 			other := task
 			claim := *task.Task.Claim
@@ -70,14 +74,13 @@ func TestExecutionPolicy(t *testing.T) {
 	}
 }
 
-// Threads is read before Tasks, but its ordinary roots are delivered after
-// the task snapshot. Tail replay can also produce the opposite ordering.
+// An unassigned task needs a known Lead or the original ordinary post in replay.
 func TestLeadPromotionOrder(t *testing.T) {
 	for _, state := range []string{"claimed", "canceled", "completed", "ready"} {
 		for _, order := range []string{"task-first", "root-first", "task-only"} {
 			t.Run(state+"/"+order, func(t *testing.T) {
 				a := testApp(t, &standIn{})
-				a.board = newBoardRuntime(board.Config{MaxActive: 1, LeaseSeconds: 90, Routes: []board.Route{{Channel: "talk", Role: "lead"}}})
+				a.board = newBoardRuntime(board.Config{MaxActive: 1, LeaseSeconds: 90, Routes: []board.Route{{Channel: "talk"}}})
 				defer a.board.Stop()
 				w := a.newWatcher()
 				root := board.Message{ID: "msg_before_watcher", Channel: "talk", Text: "An ordinary parent posted first"}
@@ -124,7 +127,7 @@ func TestLeadPromotionOrder(t *testing.T) {
 				}
 				w.handleBoard(listed)
 				want := 0
-				if state == "ready" {
+				if state == "ready" && order != "task-only" {
 					want = 1
 				}
 				if claims != want || launches != want {
@@ -143,6 +146,7 @@ func TestInterruptedClaimRecovery(t *testing.T) {
 			clearLease(r)
 			r.SetString("status", "pending")
 			r.SetString("board_reserved", "true")
+			r.SetString("board_profile", "rex/one")
 			r.SetNull("session_id")
 			r.SetNull("window_id")
 			if err := r.Write(); err != nil {
@@ -163,7 +167,7 @@ func TestInterruptedClaimRecovery(t *testing.T) {
 				return nil, errors.New("lost response")
 			}
 			w.resync()
-			task := board.TaskView{Message: board.Message{ID: r.Str("board_thread"), Channel: "work"}, Task: board.Task{State: state}}
+			task := board.TaskView{Message: board.Message{ID: r.Str("board_thread"), Channel: "work"}, Task: board.Task{Owner: "local", For: "local+rex/one", State: state}}
 			if state == "claimed" {
 				task.Task.Claim = &board.Claim{Actor: "another"}
 			}
@@ -180,7 +184,6 @@ func TestLeadDisappearsAndReplyRacesPromotion(t *testing.T) {
 	w, r := testBoardWatcher(t, s, 1)
 	defer w.board.Stop()
 	noteServer(t, w.App)
-	w.board.config.Routes[0].Role = "lead"
 	clearLease(r)
 	r.SetString("board_role", "lead")
 	r.SetString("board_running", "true")
@@ -214,6 +217,7 @@ func TestWorkerChangedDuringCheckout(t *testing.T) {
 	w, r := testBoardWatcher(t, s, 1)
 	defer w.board.Stop()
 	clearLease(r)
+	r.SetString("board_profile", "rex/one")
 	r.SetString("status", "pending")
 	r.SetString("agent", "fx")
 	r.SetNull("branch")
@@ -227,18 +231,18 @@ func TestWorkerChangedDuringCheckout(t *testing.T) {
 			if args[1] != "claim" {
 				t.Fatal(args)
 			}
-			return []byte(`{"task":{"id":"msg_running","channel":"work","task":{"state":"claimed","epoch":1,"claim":{"actor":"claim-before-test","until":"2099-01-01T00:00:00Z"}}}}`), nil
+			return []byte(`{"task":{"id":"msg_running","channel":"work","task":{"owner":"local","for":"local+rex/one","state":"claimed","epoch":1,"claim":{"actor":"local+rex/one","until":"2099-01-01T00:00:00Z"}}}}`), nil
 		case "read":
 			if !exists(r.Str("path")) {
 				t.Fatal("recheck ran before checkout")
 			}
 			checked = true
-			return []byte(`{"id":"msg_running","channel":"work","task":{"state":"claimed","epoch":2,"claim":{"actor":"claim-before-test","until":"2099-01-01T00:00:00Z"}}}`), nil
+			return []byte(`{"id":"msg_running","channel":"work","task":{"owner":"local","for":"local+rex/one","state":"claimed","epoch":2,"claim":{"actor":"local+rex/one","until":"2099-01-01T00:00:00Z"}}}`), nil
 		}
 		t.Fatal(args)
 		return nil, nil
 	}
-	task := board.TaskView{Message: board.Message{ID: r.Str("board_thread"), Channel: "work"}, Task: board.Task{State: "ready"}}
+	task := board.TaskView{Message: board.Message{ID: r.Str("board_thread"), Channel: "work"}, Task: board.Task{Owner: "local", For: "local+rex/one", State: "ready"}}
 	if err := w.processBoardTask(task); err == nil || !checked || s.called("new") != 0 {
 		t.Fatalf("stale launch: checked %v, err %v", checked, err)
 	}
@@ -291,7 +295,6 @@ func TestResumeReadRetryAndFreshStart(t *testing.T) {
 	s := &standIn{answers: map[string]string{ls: noSession, "window ls -s s9 --json": `{"revision":1,"session_id":"s9","windows":[{"window_id":"w9","layers":[]},{"window_id":"other","layers":[]}]}`, "window close -s s9 w9": ""}}
 	w, r := testBoardWatcher(t, s, 1)
 	defer w.board.Stop()
-	w.board.config.Routes[0].Role = "lead"
 	clearLease(r)
 	r.SetString("board_role", "lead")
 	r.SetString("board_need_prompt", "true")
@@ -395,7 +398,6 @@ func TestForeignClaimDuringLeadResume(t *testing.T) {
 	s := &standIn{answers: map[string]string{ls: noSession, "window ls -s s9 --json": `{"revision":1,"session_id":"s9","windows":[{"window_id":"w9","layers":[]},{"window_id":"other","layers":[]}]}`, "window close -s s9 w9": ""}}
 	w, r := testBoardWatcher(t, s, 1)
 	defer w.board.Stop()
-	w.board.config.Routes[0].Role = "lead"
 	clearLease(r)
 	r.SetString("board_role", "lead")
 	r.SetString("board_need_prompt", "true")
@@ -419,7 +421,7 @@ func TestForeignClaimDuringLeadResume(t *testing.T) {
 
 func TestBoardReplyUsesRootMessageID(t *testing.T) {
 	const id = "msg_example_1"
-	for _, prompt := range []string{leadPrompt(board.Config{}, id, ""), workerPrompt(id), wakePrompt(id)} {
+	for _, prompt := range []string{leadPrompt("work", id, ""), workerPrompt(id), wakePrompt(id)} {
 		if !strings.Contains(prompt, "vercel board reply "+id+" 'message' --json") || strings.Contains(prompt, "--profile") {
 			t.Fatal("reply needs the exact root message ID and inherited profile")
 		}

@@ -28,10 +28,7 @@ func TestBoardWorkflowSmoke(t *testing.T) {
 	if b.url == "" || b.scope == "" || !strings.HasPrefix(b.channel, "rex-board-") {
 		t.Fatal("exact Board URL/scope and a synthetic rex-board channel are required")
 	}
-	leadChannel := b.channel + "-lead"
-	workChannel := b.channel + "-work"
-	leadChannel = fmt.Sprintf("%s-%d", leadChannel, time.Now().UnixNano())
-	workChannel = fmt.Sprintf("%s-%d", workChannel, time.Now().UnixNano())
+	channel := fmt.Sprintf("%s-%d", b.channel, time.Now().UnixNano())
 
 	interrupt, stopInterrupt := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopInterrupt()
@@ -58,14 +55,12 @@ func TestBoardWorkflowSmoke(t *testing.T) {
 		defer stop()
 		b.cleanupTestChannels(t, cleanupCtx, privateChannels)
 	}()
-	for _, channel := range []string{leadChannel, workChannel} {
-		if _, err := b.run(ctx, "channels", "create", channel, "--private", "--as", "rex-board-smoke"); err != nil {
-			t.Fatal(err)
-		}
-		privateChannels = append(privateChannels, channel)
-		if _, err := b.run(ctx, "read", channel, "--limit", "30"); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := b.run(ctx, "channels", "create", channel, "--private", "--as", "rex-board-smoke"); err != nil {
+		t.Fatal(err)
+	}
+	privateChannels = append(privateChannels, channel)
+	if _, err := b.run(ctx, "read", channel, "--limit", "30"); err != nil {
+		t.Fatal(err)
 	}
 	repo, origin := filepath.Join(root, "repo"), filepath.Join(root, "origin.git")
 	for _, args := range [][]string{{"init", "-q", "--bare", "-b", "main", origin}, {"init", "-q", "-b", "main", repo}} {
@@ -90,51 +85,17 @@ func TestBoardWorkflowSmoke(t *testing.T) {
 	}
 
 	agentsPath := filepath.Join(root, "agents.conf")
-	created, err := b.run(ctx, "post", leadChannel, `Use English. Keep all replies and results to a single short line, and put this instruction in both child briefs. Plan exactly one implementation task and one review task in the configured worker channel, then complete the parent only after that review succeeds. The implementation worker must create a new empty git commit with the exact message "workflow evidence: implementation" in its worktree, then report its branch and prove the commit. The independent review task must need the implementation, use source_task so its separate checkout includes that implementation commit, inspect actual git log evidence, and reply "review passed" before completion. Do not implement the task in the Lead control folder, use no other Board channel, make no other file changes, and do not push or merge. Omit repo labels because the worker channel selects the correct repository. Use single literal commands without pipes, redirects, chaining or shell variables. Use vercel board tasks create CHANNEL "task text" --label role=worker --label parent=ID --label lead=HANDLE --json with positional CHANNEL. No other commands or flags except those needed for dependencies and reporting. Use vercel board whoami --json for your handle. Include --json on task creation, use separate --label and --needs flags. Give both workers these constraints: one literal command at a time, never use pipes, command chaining, redirection, or variables. Use only git branch --show-current and git log -1 for implementation proof. Review with git show --stat HEAD. Report the full commit ID and include it in the task result. After promotion end your turn and wait for the dispatcher to claim the parent, then read both child threads and verify their evidence before completion.`, "--as", "rex-board-smoke")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var posted struct {
-		Message struct {
-			ID string `json:"id"`
-		} `json:"message"`
-	}
-	if err := json.Unmarshal(created, &posted); err != nil || posted.Message.ID == "" {
-		failure("parent post: %s", created)
-	}
-	parentID := posted.Message.ID
-	defer func() {
-		cleanupCtx, stop := context.WithTimeout(context.Background(), 45*time.Second)
-		defer stop()
-		out, err := b.run(cleanupCtx, "tasks", workChannel, "--state", "all")
-		var tasks struct{ Tasks []board.TaskView }
-		if err != nil || json.Unmarshal(out, &tasks) != nil {
-			t.Errorf("list synthetic children: %v", err)
-		} else {
-			for _, child := range tasks.Tasks {
-				if child.Label("parent") == parentID && child.Message.Channel == workChannel && child.Message.By.Profile == "lead-1" {
-					if _, err := b.run(cleanupCtx, "delete", child.ID(), "--as", "lead-1"); err != nil {
-						t.Error(err)
-					}
-				}
-			}
-		}
-		if _, err := b.run(cleanupCtx, "delete", parentID, "--as", "rex-board-smoke"); err != nil {
-			t.Error(err)
-		}
-	}()
-
 	binary := os.Getenv("REX_BOARD_BIN")
 	if binary == "" {
 		binary = "../dist/rex-board"
 	}
 	binary, _ = filepath.Abs(binary)
-	agentName := smokeAgent(t, root, parentID, workChannel)
+	agentName := smokeAgent(t, root, "", channel)
 	configPath := filepath.Join(root, "board.json")
 	config := map[string]any{
 		"url": b.url, "scope": b.scope, "max_active_agents": 2, "default_agent": agentName, "default_repo": repo,
 		"lease_seconds": 300, "renew_seconds": 100,
-		"channels": []map[string]string{{"channel": leadChannel, "role": "lead"}, {"channel": workChannel, "role": "worker", "repo": repo}},
+		"channels": []map[string]string{{"channel": channel, "repo": repo}},
 	}
 	data, _ := json.MarshalIndent(config, "", "  ")
 	if err := os.WriteFile(configPath, data, 0o644); err != nil {
@@ -153,19 +114,70 @@ func TestBoardWorkflowSmoke(t *testing.T) {
 	if err := watch.Start(); err != nil {
 		t.Fatal(err)
 	}
+	var parentID string
+	defer func() {
+		if parentID == "" {
+			return
+		}
+		cleanupCtx, stop := context.WithTimeout(context.Background(), 45*time.Second)
+		defer stop()
+		out, err := b.run(cleanupCtx, "tasks", channel, "--state", "all")
+		var tasks struct{ Tasks []board.TaskView }
+		if err != nil || json.Unmarshal(out, &tasks) != nil {
+			t.Errorf("list synthetic children: %v", err)
+		} else {
+			for _, child := range tasks.Tasks {
+				if child.Label("parent") == parentID && child.Message.Channel == channel && child.Message.By.Profile == "lead-1" {
+					if _, err := b.run(cleanupCtx, "delete", child.ID(), "--as", "lead-1"); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+		}
+		if _, err := b.run(cleanupCtx, "delete", parentID, "--as", "rex-board-smoke"); err != nil {
+			t.Error(err)
+		}
+	}()
+
 	defer stopSmokeWatcher(t, watch, root)
 
+	for {
+		files, _ := filepath.Glob(filepath.Join(root, "workspaces", ".rex-board", "board", "*.cursor"))
+		if len(files) == 1 {
+			break
+		}
+		if ctx.Err() != nil {
+			failure("subscription did not start")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	created, err := b.run(ctx, "post", channel, `Use English. Keep all replies and results to a single short line, and put this instruction in both child briefs. Plan exactly one implementation task and one review task in this channel, then complete the parent only after that review succeeds. The implementation worker must create a new empty git commit with the exact message "workflow evidence: implementation" in its worktree, then report its branch and prove the commit. The independent review task must need the implementation, use source_task so its separate checkout includes that implementation commit, inspect actual git log evidence, and reply "review passed" before completion. Do not implement the task in the Lead control folder, use no other Board channel, make no other file changes, and do not push or merge. Omit repo labels because this channel selects the correct repository. Use single literal commands without pipes, redirects, chaining or shell variables. Use vercel board tasks create CHANNEL "task text" --for rex/impl --label parent=ID --json with positional CHANNEL. Use --for rex/review for the reviewer instead. No other commands or flags except those needed for dependencies and reporting. Use vercel board whoami --json for your handle. Include --json on task creation, use separate --label and --needs flags. Give both workers these constraints: one literal command at a time, never use pipes, command chaining, redirection, or variables. Use only git branch --show-current and git log -1 for implementation proof. Review with git show --stat HEAD. Report the full commit ID and include it in the task result. After promotion end your turn and wait for the dispatcher to claim the parent, then read both child threads and verify their evidence before completion.`, "--as", "rex-board-smoke")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var posted struct {
+		Message struct {
+			ID string `json:"id"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal(created, &posted); err != nil || posted.Message.ID == "" {
+		failure("parent post: %s", created)
+	}
+	parentID = posted.Message.ID
+	if err := os.WriteFile(filepath.Join(root, "parent"), []byte(parentID), 0600); err != nil {
+		t.Fatal(err)
+	}
 	var parent board.TaskView
 	parentDone := false
 	observedClaim := false
 	for !parentDone {
 		if parent.Task.State == "" {
-			if data, err := b.run(ctx, "tasks", workChannel, "--state", "all"); err == nil {
+			if data, err := b.run(ctx, "tasks", channel, "--state", "all"); err == nil {
 				var page struct{ Tasks []board.TaskView }
 				if json.Unmarshal(data, &page) == nil {
 					var ids []string
 					for _, task := range page.Tasks {
-						if task.Label("parent") == parentID && task.Message.Channel == workChannel {
+						if task.Label("parent") == parentID && task.Message.Channel == channel {
 							ids = append(ids, task.ID())
 						}
 					}
@@ -178,7 +190,7 @@ func TestBoardWorkflowSmoke(t *testing.T) {
 				}
 			}
 		}
-		approveMatchingBoardPrompts(ctx, root, parentID, workChannel)
+		approveMatchingBoardPrompts(ctx, root, parentID, channel)
 		if ctx.Err() != nil {
 			failure("parent did not complete: %v", ctx.Err())
 		}
@@ -205,12 +217,16 @@ func TestBoardWorkflowSmoke(t *testing.T) {
 		time.Sleep(2 * time.Second)
 	}
 
-	list, err := b.run(ctx, "tasks", workChannel, "--state", "all")
+	list, err := b.run(ctx, "tasks", channel, "--state", "all")
 	if err != nil {
 		failure("list child tasks: %v", err)
 	}
 	var children struct{ Tasks []board.TaskView }
-	if json.Unmarshal(list, &children) != nil || len(children.Tasks) != 2 {
+	if json.Unmarshal(list, &children) != nil {
+		failure("parse tasks")
+	}
+	children.Tasks = slices.DeleteFunc(children.Tasks, func(t board.TaskView) bool { return t.ID() == parentID })
+	if len(children.Tasks) != 2 {
 		failure("expected exactly two children: %s", list)
 	}
 	impl, review := children.Tasks[0], children.Tasks[1]
@@ -218,11 +234,11 @@ func TestBoardWorkflowSmoke(t *testing.T) {
 		impl, review = review, impl
 	}
 	for _, child := range children.Tasks {
-		if child.Label("parent") != parentID || child.Task.State != "completed" || child.Task.Result == "" {
+		if child.WorkerProfile() == "" || child.Label("parent") != parentID || child.Task.State != "completed" || child.Task.Result == "" {
 			failure("unexpected child: %+v", child)
 		}
 	}
-	if review.Label("source_task") != impl.ID() || !slices.Contains(review.Task.Needs, impl.ID()) || !slices.Contains(parent.Task.Needs, review.ID()) {
+	if impl.WorkerProfile() != "rex/impl" || review.WorkerProfile() != "rex/review" || review.Label("source_task") != impl.ID() || !slices.Contains(review.Task.Needs, impl.ID()) || !slices.Contains(parent.Task.Needs, review.ID()) {
 		failure("invalid review dependencies: parent=%v, children=%s", parent.Task.Needs, list)
 	}
 	implementation := waitForBinding(ctx, root, impl.ID(), "archived")

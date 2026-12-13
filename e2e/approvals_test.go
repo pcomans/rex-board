@@ -243,6 +243,7 @@ func smokeCommand(cmd string, r smokeBinding, ids map[string]bool, parent, work 
 	}
 	isChild := args[4] == work
 	hasParent, source, needs := false, "", ""
+	assigned := ""
 	switch args[4] {
 	case parent:
 		args = args[5:]
@@ -256,6 +257,11 @@ func smokeCommand(cmd string, r smokeBinding, ids map[string]bool, parent, work 
 	}
 	for len(args) >= 2 {
 		switch args[0] {
+		case "--for":
+			if !isChild || assigned != "" || (args[1] != "rex/impl" && args[1] != "rex/review") {
+				return false
+			}
+			assigned = args[1]
 		case "--needs":
 			needs = args[1]
 			if !ids[args[1]] {
@@ -267,10 +273,6 @@ func smokeCommand(cmd string, r smokeBinding, ids map[string]bool, parent, work 
 				return false
 			}
 			switch key {
-			case "role":
-				if value != "worker" {
-					return false
-				}
 			case "parent":
 				hasParent = true
 				if value != parent {
@@ -279,10 +281,6 @@ func smokeCommand(cmd string, r smokeBinding, ids map[string]bool, parent, work 
 			case "source_task":
 				source = value
 				if !ids[value] {
-					return false
-				}
-			case "lead":
-				if value == "" {
 					return false
 				}
 			case "repo":
@@ -296,7 +294,7 @@ func smokeCommand(cmd string, r smokeBinding, ids map[string]bool, parent, work 
 		}
 		args = args[2:]
 	}
-	return len(args) == 0 && ((!isChild && needs != "") || (isChild && hasParent && source == needs))
+	return len(args) == 0 && ((!isChild && needs != "") || (isChild && assigned != "" && hasParent && source == needs))
 }
 
 func smokeAgent(t *testing.T, root, parent, work string) string {
@@ -354,7 +352,11 @@ func TestSmokePermissionHook(t *testing.T) {
 	}
 	decision := "deny"
 	parent, work := os.Getenv("REX_SMOKE_PARENT"), os.Getenv("REX_SMOKE_WORK")
-	if json.NewDecoder(os.Stdin).Decode(&input) == nil {
+	if work != "" {
+		data, _ := os.ReadFile(filepath.Join(root, "parent"))
+		parent = string(data)
+	}
+	if json.NewDecoder(os.Stdin).Decode(&input) == nil && parent != "" {
 		for _, r := range smokeBindings(root) {
 			if r.Status == "active" && r.Profile == os.Getenv("BOARD_PROFILE") && filepath.Clean(input.CWD) == r.Path && smokeCommand(input.Tool.Command, r, workflowIDs(root, parent), parent, work) {
 				decision = "allow"
@@ -426,11 +428,11 @@ func TestOnlySyntheticSmokeCommands(t *testing.T) {
 		"vercel board reply msg_root 'test'; echo more": false,
 		"vercel board reply msg_root $(echo bad)":       false,
 		"vercel board reply msg_root --file":            false,
-		"vercel board tasks create work 'Review' --label parent=msg_root --label source_task=msg_impl --needs msg_impl --json": true,
-		"vercel board tasks create work 'Review' --label parent=msg_root --label source_task=msg_impl":                         false,
-		"vercel board tasks create work-other 'Review' --label parent=msg_root":                                                false,
-		"vercel board tasks complete msg_impl 'ok'":                                                                            false,
-		"git commit --allow-empty -m 'workflow evidence: implementation'":                                                      false,
+		"vercel board tasks create work 'Review' --for rex/review --label parent=msg_root --label source_task=msg_impl --needs msg_impl --json": true,
+		"vercel board tasks create work 'Review' --for rex/review --label parent=msg_root --label source_task=msg_impl":                         false,
+		"vercel board tasks create work-other 'Review' --label parent=msg_root":                                                                 false,
+		"vercel board tasks complete msg_impl 'ok'":                                                                                             false,
+		"git commit --allow-empty -m 'workflow evidence: implementation'":                                                                       false,
 	} {
 		if got := smokeCommand(cmd, r, ids, "msg_root", "work"); got != want {
 			t.Errorf("approval %q = %v", cmd, got)

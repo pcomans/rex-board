@@ -22,8 +22,13 @@ const (
 
 func (b *boardRuntime) executionFor(r *records.Record, t board.TaskView) execution {
 	if !b.routed(r) || deliveryPending(r) || rollbackPending(r) || r.Str("status") == "deleted" ||
-		t.ID() != r.Str("board_thread") || t.Message.Channel != r.Str("board_channel") || t.Message.Deleted ||
-		b.config.Role(t) != r.Str("board_role") {
+		t.ID() != r.Str("board_thread") || t.Message.Channel != r.Str("board_channel") || t.Message.Deleted {
+		return noTurn
+	}
+	if r.Str("board_role") == "lead" && t.Task.For != "" {
+		return noTurn
+	}
+	if r.Str("board_role") == "worker" && t.Task.For != "" && t.WorkerProfile() != r.Str("board_profile") {
 		return noTurn
 	}
 	if hasLocalClaim(r) {
@@ -34,7 +39,7 @@ func (b *boardRuntime) executionFor(r *records.Record, t board.TaskView) executi
 	}
 	switch r.Str("board_role") {
 	case "worker":
-		if t.Task.State == "ready" && t.Label("cleanup") != "delete" {
+		if t.Task.State == "ready" && t.WorkerProfile() != "" && t.Label("cleanup") != "delete" {
 			return acquireClaim
 		}
 	case "lead":
@@ -81,6 +86,14 @@ func (w *watcher) acquire(r *records.Record, t board.TaskView) (*records.Record,
 	if err != nil {
 		return nil, w.claimFailed(r, t, err)
 	}
+	// Board may have returned this task to the pool between the read
+	// and the claim. Never launch or renew a claim for a different assignment.
+	if r.Str("board_role") == "worker" && claimed.Task.Claim.Actor != t.Task.For {
+		return nil, fmt.Errorf("Board returned an unexpected claim actor for %s", t.ID())
+	}
+	if claimed.Task.For != t.Task.For {
+		return nil, w.board.client.Release(w.board.ctx, t.ID(), profile)
+	}
 	if err := w.recordClaim(r, claimed); err != nil {
 		return nil, err
 	}
@@ -108,7 +121,7 @@ func (a *App) verifyWorkerLaunch(r *records.Record) error {
 	return nil
 }
 
-// Root events, capacity changes, retries, decisions and replies converge
+// Root events, capacity changes, retries and replies converge
 // here. Only a pending binding can start without a notice or integration.
 func (w *watcher) dispatchLead(r *records.Record) error {
 	if deliveryPending(r) || rollbackPending(r) || r.Str("board_running") == "true" || r.Str("board_need_prompt") == "true" ||

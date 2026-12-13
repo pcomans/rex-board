@@ -169,7 +169,7 @@ func TestReloadInvalidAndDisabled(t *testing.T) {
 	}
 }
 
-func TestSameProfileDifferentActorAndQueuedDecisions(t *testing.T) {
+func TestSameProfileDifferentActorAndQueuedBlockers(t *testing.T) {
 	w, r := testBoardWatcher(t, &standIn{}, 1)
 	defer w.board.Stop()
 	r.SetString("board_role", "lead")
@@ -200,7 +200,7 @@ func TestSameProfileDifferentActorAndQueuedDecisions(t *testing.T) {
 	}
 	for _, id := range []string{"one", "two", "one"} {
 		task := board.TaskView{Message: board.Message{ID: id, Labels: map[string]string{"parent": r.Str("board_thread")}}, Task: board.Task{State: "blocked"}}
-		if err := w.processDecisionTask(task); err != nil {
+		if err := w.notifyParent(task, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -208,7 +208,7 @@ func TestSameProfileDifferentActorAndQueuedDecisions(t *testing.T) {
 	prompt := boardWakePrompt(current)
 	for _, id := range []string{"one", "two"} {
 		if strings.Count(prompt, "read "+id+" --json") != 1 {
-			t.Fatal("lost or duplicated decision", id)
+			t.Fatal("lost or duplicated blocker", id)
 		}
 	}
 }
@@ -233,12 +233,13 @@ func TestClaimFailureSchedulesAuthoritativeRetry(t *testing.T) {
 	w, r := testBoardWatcher(t, &standIn{}, 1)
 	defer w.board.Stop()
 	clearLease(r)
+	r.SetString("board_profile", "rex/one")
 	r.SetString("status", "pending")
 	if err := r.Write(); err != nil {
 		t.Fatal(err)
 	}
 	id := r.Str("board_task_id")
-	task := board.TaskView{Message: board.Message{ID: id, Channel: "work"}, Task: board.Task{State: "ready"}}
+	task := board.TaskView{Message: board.Message{ID: id, Channel: "work"}, Task: board.Task{Owner: "local", For: "local+rex/one", State: "ready"}}
 	w.board.client.Run = func(_ context.Context, args ...string) ([]byte, error) {
 		if args[0] == "tasks" && args[1] == "claim" {
 			return nil, errors.New("offline")
@@ -262,7 +263,7 @@ func TestClaimFailureSchedulesAuthoritativeRetry(t *testing.T) {
 
 func TestSnapshotListingRetriesBeforeTailDelivery(t *testing.T) {
 	a := testApp(t, &standIn{})
-	b := newBoardRuntime(board.Config{URL: "https://example.invalid", Routes: []board.Route{{Channel: "work", Role: "worker"}}})
+	b := newBoardRuntime(board.Config{URL: "https://example.invalid", Routes: []board.Route{{Channel: "work"}}})
 	defer b.Stop()
 	tail := a.home + "/transport"
 	if err := os.WriteFile(tail, []byte("#!/bin/sh\necho '{\"type\":\"task.ready\",\"cursor\":\"new\"}'\nsleep 20\n"), 0700); err != nil {
@@ -528,8 +529,7 @@ func TestQueuedLeadRechecksPromotion(t *testing.T) {
 	s := &standIn{answers: map[string]string{"ls --json": `{"sessions":[]}`}}
 	w, r := testBoardWatcher(t, s, 1)
 	defer w.board.Stop()
-	w.board.config.Routes[0].Role = "lead"
-	if err := w.ensureLead("work", "parent", ""); err != nil {
+	if err := w.ensureLead("work", "parent"); err != nil {
 		t.Fatal(err)
 	}
 	var task board.TaskView

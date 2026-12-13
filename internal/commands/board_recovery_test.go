@@ -226,11 +226,11 @@ func TestParentNotificationReplay(t *testing.T) {
 	check := func(reply string, want bool) {
 		t.Helper()
 		w = w.App.newWatcher()
-		if err := w.notifyParent(task, reply, true); err != nil {
+		if err := w.notifyParent(task, reply); err != nil {
 			t.Fatal(err)
 		}
 		cur, _ := records.Read(parent.File)
-		if (cur.Str("board_pending_notice") == "true") != want || (cur.Str("board_decision_notice") == task.ID()) != want {
+		if (cur.Str("board_pending_notice") == "true") != want || (cur.Str("board_child_notice") == task.ID()) != want {
 			t.Fatalf("state=%s epoch=%d reply=%q want wake=%v", task.Task.State, task.Task.Epoch, reply, want)
 		}
 		if err := records.Update(parent.File, consumeNotices); err != nil {
@@ -257,7 +257,7 @@ func TestParentNotificationReplay(t *testing.T) {
 			t.Fatal(err)
 		}
 		cur, _ := records.Read(parent.File)
-		if (cur.Str("board_pending_notice") == "true") != want || cur.Has("board_decision_notice") {
+		if (cur.Str("board_pending_notice") == "true") != want || (cur.Str("board_child_notice") == task.ID()) != want {
 			t.Fatal("incorrect worker notification")
 		}
 		if err := records.Update(parent.File, consumeNotices); err != nil {
@@ -268,7 +268,7 @@ func TestParentNotificationReplay(t *testing.T) {
 
 func TestRestartBeforeFirstTailCheckpoint(t *testing.T) {
 	a := testApp(t, &standIn{})
-	cfg := board.Config{URL: "https://example.invalid", Routes: []board.Route{{Channel: "talk", Role: "lead"}}}
+	cfg := board.Config{URL: "https://example.invalid", Routes: []board.Route{{Channel: "talk"}}}
 	transport := filepath.Join(a.home, "tail")
 	// Echo the opaque --after argument back as the event ID so the test can
 	// observe the replay position of the actual transport after a restart.
@@ -347,7 +347,6 @@ func TestCopiedBindingCannotDispatch(t *testing.T) {
 	s := &standIn{}
 	w, r := testBoardWatcher(t, s, 2)
 	defer w.board.Stop()
-	w.board.config.Routes[0].Role = "lead"
 	clearLease(r)
 	r.SetString("board_role", "lead")
 	r.SetString("board_task_id", "")

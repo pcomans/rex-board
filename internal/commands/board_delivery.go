@@ -20,7 +20,7 @@ func consumeNotices(r *records.Record) {
 		r.SetNull("board_notice_id")
 	}
 	r.SetString("board_pending_notice", "false")
-	r.SetNull("board_decision_notice")
+	r.SetNull("board_child_notice")
 }
 
 func deliveryPending(r *records.Record) bool { return r.Has("board_send_at") }
@@ -76,14 +76,10 @@ func (w *watcher) sendBoardPrompt(r *records.Record, bid string) error {
 	})
 }
 
-func (w *watcher) processDecisionTask(t board.TaskView) error {
-	return w.notifyParent(t, "", true)
-}
-
 // A listing describes a state, not a new request for attention. Remember the
 // transition per child on the parent even after the pending wake is consumed.
 // A later claim has its own epoch. Replies are independent of task changes.
-func (w *watcher) notifyParent(t board.TaskView, reply string, decision bool) error {
+func (w *watcher) notifyParent(t board.TaskView, reply string) error {
 	parent, err := w.bindingByThread(t.Label("parent"))
 	if err != nil {
 		return err
@@ -93,7 +89,7 @@ func (w *watcher) notifyParent(t board.TaskView, reply string, decision bool) er
 	}
 	key := "board_child_state_" + t.ID()
 	replyKey := "board_child_reply_" + t.ID()
-	if decision && t.Task.State != "blocked" {
+	if t.Task.State != "blocked" && t.Task.State != "failed" && t.Task.State != "canceled" {
 		if !parent.Has(key) {
 			return nil
 		}
@@ -115,11 +111,9 @@ func (w *watcher) notifyParent(t board.TaskView, reply string, decision bool) er
 		if reply != "" {
 			cur.SetString(replyKey, reply)
 		}
-		if decision {
-			pending := strings.Fields(cur.Str("board_decision_notice"))
-			if !slices.Contains(pending, t.ID()) {
-				cur.SetString("board_decision_notice", strings.Join(append(pending, t.ID()), " "))
-			}
+		pending := strings.Fields(cur.Str("board_child_notice"))
+		if !slices.Contains(pending, t.ID()) {
+			cur.SetString("board_child_notice", strings.Join(append(pending, t.ID()), " "))
 		}
 	}); err != nil {
 		return err

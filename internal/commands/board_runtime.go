@@ -176,30 +176,22 @@ func (b *boardRuntime) Start(a *App) <-chan boardInput {
 
 func (b *boardRuntime) follow(a *App, channel string) {
 	ctx := b.ctx
-	route, _ := b.config.RouteFor(channel)
 	var initial string
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 		cursor, err := b.readCursor(a, channel)
-		var roots []board.Message
-		if err == nil && (route.Role == "lead" || (cursor == "" && initial == "")) {
-			var latest string
-			if route.Role == "lead" {
-				roots, latest, err = b.client.Threads(ctx, channel)
-			} else {
-				latest, err = b.client.Cursor(ctx, channel)
-			}
-			if err == nil && cursor == "" && initial == "" {
-				initial = latest
-			}
-		}
 		if err == nil && cursor == "" {
-			// Save the baseline before a tail or snapshot can have effects.
-			// Retain it across write failures, even if newer roots appear.
-			cursor = initial
-			err = b.checkpoint(a, channel, cursor)
+			// A first subscription starts at Board's current cursor. Keep
+			// this baseline even if persisting it takes more than one try.
+			if initial == "" {
+				initial, err = b.client.Cursor(ctx, channel)
+			}
+			if err == nil {
+				cursor = initial
+				err = b.checkpoint(a, channel, cursor)
+			}
 		}
 		if err != nil {
 			a.logf("Board %s: %v", channel, err)
@@ -238,24 +230,6 @@ func (b *boardRuntime) follow(a *App, channel string) {
 				a.logf("Board %s: transport task %s state=%q", channel, t.ID(), t.Task.State)
 				select {
 				case b.input <- boardInput{tail: tail, channel: channel, snapshot: &t}:
-				case <-ctx.Done():
-					cancelTail()
-					return
-				}
-			}
-		}
-		if len(roots) > 0 {
-			// A channel cursor is newer than the roots returned with it. Feed
-			// ordinary discussions explicitly; unlike tasks, they have no other
-			// initial snapshot from Tasks above.
-			for _, message := range roots {
-				if message.ID == "" || message.Channel != channel || message.Deleted || message.Task != nil || message.Labels["board.task"] != "" {
-					continue
-				}
-				e := board.Event{Type: "message.posted"}
-				e.Message = &message
-				select {
-				case b.input <- boardInput{tail: tail, channel: channel, event: e}:
 				case <-ctx.Done():
 					cancelTail()
 					return
@@ -401,7 +375,7 @@ func (w *watcher) processBoardMessage(channel string, e board.Event) error {
 	if id == "" {
 		return errors.New("posted event has no message ID")
 	}
-	route, ok := w.board.config.RouteFor(channel)
+	_, ok := w.board.config.RouteFor(channel)
 	if !ok {
 		return nil
 	}
@@ -415,7 +389,7 @@ func (w *watcher) processBoardMessage(channel string, e board.Event) error {
 		}
 		return w.processBoardTask(t)
 	}
-	if route.Role != "lead" || e.Payload.Re != "" {
+	if e.Payload.Re != "" {
 		r, err := w.bindingByThread(id)
 		if err != nil {
 			return err
@@ -437,21 +411,19 @@ func (w *watcher) processBoardMessage(channel string, e board.Event) error {
 				return nil
 			}
 		}
-		// Decisions have no local workspace. Their replies carry the root
-		// ID, but the responsible parent is a label on the root itself.
-		if r == nil && e.Payload.Re != "" && route.Role == "decision" {
-			t, err := w.board.client.Thread(w.board.ctx, id)
+		if r != nil && r.Str("board_role") == "worker" && r.Str("board_task_state") == "blocked" && r.Str("board_parent") != "" {
+			t, err := w.board.client.Task(w.board.ctx, id)
 			if err != nil {
 				return err
 			}
-			if t.Message.Channel != channel || t.Message.Deleted || t.Task.State != "blocked" || w.board.config.Role(t) != "decision" {
+			if t.Message.Channel != channel || t.Message.Deleted || t.Task.State != "blocked" {
 				return nil
 			}
-			return w.notifyParent(t, e.Message.ID, true)
+			return w.notifyParent(t, e.Message.ID)
 		}
 		return w.notifyReply(r, e.Message.ID)
 	}
-	return w.ensureLead(channel, id, "")
+	return w.ensureLead(channel, id)
 }
 
 func (w *watcher) processBoardTask(t board.TaskView) error {
@@ -471,39 +443,18 @@ func (w *watcher) processBoardTask(t board.TaskView) error {
 	if r != nil && rollbackPending(r) {
 		return fmt.Errorf("waiting for unpublished tab closure")
 	}
-	role := w.board.config.Role(t)
-	// Labels route new work. Lifecycle events still belong to the original
-	// tab, even if the owner has since edited or removed the role label.
-	if r != nil && r.Str("board_role") != "" && r.Str("board_role") != role {
-		if t.Task.State == "ready" || t.Task.State == "claimed" {
-			// Don't start a different role or re-open the old one.
-			if !hasLocalClaim(r) || t.Task.HeldBy(leaseOwner(r)) {
-				return nil
-			}
-			if err := w.syncBoardBinding(t, r); err != nil {
-				return err
-			}
-			if r.Str("board_role") == "lead" {
-				return w.closeLead(r)
-			}
-			return w.fenceWorker(r)
-		}
-		role = r.Str("board_role")
-	}
-	if role != "lead" && role != "worker" && role != "decision" {
+	// Only an ordinary root can create a Lead. Promotion keeps that
+	// conversation, even when child tasks share its channel.
+	if r == nil && t.WorkerProfile() == "" {
 		return nil
 	}
 	if err := w.syncBoardBinding(t, r); err != nil {
 		return err
 	}
-	switch role {
-	case "lead":
+	if r != nil && r.Str("board_role") == "lead" {
 		return w.processLeadTask(t)
-	case "worker":
-		return w.processWorkerTask(t)
-	default:
-		return w.processDecisionTask(t)
 	}
+	return w.processWorkerTask(t)
 }
 
 func (w *watcher) syncBoardBinding(t board.TaskView, r *records.Record) error {

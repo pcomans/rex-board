@@ -14,7 +14,7 @@ import (
 
 func validConfig() Config {
 	return Config{URL: "https://example.invalid/api/board", MaxActive: 2, LeaseSeconds: 300, RenewSeconds: 100,
-		Routes: []Route{{Channel: "intake", Role: "lead"}, {Channel: "work", Role: "worker", Repo: "api"}}}
+		Routes: []Route{{Channel: "intake"}, {Channel: "work", Repo: "api"}}}
 }
 
 func TestLoadConfigDisabledAndDefaults(t *testing.T) {
@@ -22,7 +22,7 @@ func TestLoadConfigDisabledAndDefaults(t *testing.T) {
 	if _, ok, err := LoadConfig(path); ok || err != nil {
 		t.Fatalf("missing config: ok=%v err=%v", ok, err)
 	}
-	if err := os.WriteFile(path, []byte(`{"url":"https://example.invalid/api/board","channels":[{"channel":"work","role":"worker"}]}`), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(`{"url":"https://example.invalid/api/board","channels":[{"channel":"work"}]}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	c, ok, err := LoadConfig(path)
@@ -45,7 +45,6 @@ func TestConfigRefusesBroadOrUnsafeInput(t *testing.T) {
 		"prefix":        func(c *Config) { c.Routes[0].Channel = "work/" },
 		"hash prefix":   func(c *Config) { c.Routes[0].Channel = "#work" },
 		"duplicate":     func(c *Config) { c.Routes = append(c.Routes, c.Routes[0]) },
-		"bad role":      func(c *Config) { c.Routes[0].Role = "everybody" },
 		"no capacity":   func(c *Config) { c.MaxActive = 0 },
 		"long lease":    func(c *Config) { c.LeaseSeconds = 301 },
 		"bad renewal":   func(c *Config) { c.RenewSeconds = 300 },
@@ -64,12 +63,12 @@ func TestRoutingLabelsOverrideDefaults(t *testing.T) {
 	var task TaskView
 	task.Message.Channel = "work"
 	task.Message.Labels = map[string]string{"role": "lead", "repo": "web"}
-	if c.Role(task) != "lead" || c.Repo(task) != "web" {
-		t.Errorf("labeled route: role=%s repo=%s", c.Role(task), c.Repo(task))
+	if c.Repo(task) != "web" {
+		t.Errorf("labeled route: repo=%s", c.Repo(task))
 	}
 	task.Message.Labels = nil
-	if c.Role(task) != "worker" || c.Repo(task) != "api" {
-		t.Errorf("channel route: role=%s repo=%s", c.Role(task), c.Repo(task))
+	if c.Repo(task) != "api" {
+		t.Errorf("channel route: repo=%s", c.Repo(task))
 	}
 	if _, ok := c.RouteFor("unconfigured"); ok {
 		t.Error("an unconfigured channel matched")
@@ -158,20 +157,6 @@ func TestClientTaskCalls(t *testing.T) {
 	}
 }
 
-func TestThreadsReturnsRootsAndNewerCursor(t *testing.T) {
-	c := NewClient(Config{URL: "https://example.invalid/boards/b"})
-	c.Run = func(_ context.Context, args ...string) ([]byte, error) {
-		if strings.Join(args, " ") != "read talk --json --limit 50" {
-			t.Fatalf("unexpected read: %v", args)
-		}
-		return []byte(`{"threads":[{"message":{"id":"msg_existing","channel":"talk","text":"A question","deleted":false}}],"cursor":"mxjrxt82.after"}`), nil
-	}
-	roots, cursor, err := c.Threads(context.Background(), "talk")
-	if err != nil || len(roots) != 1 || roots[0].ID != "msg_existing" || cursor != "mxjrxt82.after" {
-		t.Fatalf("roots=%+v cursor=%q err=%v", roots, cursor, err)
-	}
-}
-
 func TestClientTasksPages(t *testing.T) {
 	c := NewClient(validConfig())
 	var calls int
@@ -192,24 +177,6 @@ func TestClientTasksPages(t *testing.T) {
 	tasks, err := c.Tasks(context.Background(), "work")
 	if err != nil || len(tasks) != 50 || calls != 2 {
 		t.Errorf("tasks=%d calls=%d err=%v", len(tasks), calls, err)
-	}
-}
-
-func TestOlderThreadsKeepFirstCursor(t *testing.T) {
-	c := NewClient(validConfig())
-	c.Run = func(_ context.Context, args ...string) ([]byte, error) {
-		switch strings.Join(args, " ") {
-		case "read talk --json --limit 50":
-			return []byte(`{"threads":[{"message":{"id":"new","channel":"talk"}}],"cursor":"initial","older":"before"}`), nil
-		case "read talk --json --limit 50 --before before":
-			return []byte(`{"threads":[{"message":{"id":"old","channel":"talk"}}],"cursor":"later","older":null}`), nil
-		}
-		t.Fatalf("unexpected arguments %v", args)
-		return nil, nil
-	}
-	roots, cursor, err := c.Threads(context.Background(), "talk")
-	if err != nil || len(roots) != 2 || roots[1].ID != "old" || cursor != "initial" {
-		t.Fatalf("roots=%v cursor=%s err=%v", roots, cursor, err)
 	}
 }
 

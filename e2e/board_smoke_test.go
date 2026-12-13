@@ -156,16 +156,10 @@ func TestBoardSmoke(t *testing.T) {
 		defer stop()
 		b.cleanupTestChannels(t, cleanupCtx, privateChannels)
 	}()
-	leadChannel := b.channel + "-intake"
 	if _, err := b.run(ctx, "channels", "create", b.channel, "--private", "--as", "rex-board-smoke"); err != nil {
 		t.Fatal(err)
 	}
 	privateChannels = append(privateChannels, b.channel)
-	if _, err := b.run(ctx, "channels", "create", leadChannel, "--private", "--as", "rex-board-smoke"); err != nil {
-		t.Fatal(err)
-	}
-	privateChannels = append(privateChannels, leadChannel)
-	// Read the new channel before posting anything, following its conventions.
 	if _, err := b.run(ctx, "read", b.channel, "--limit", "30"); err != nil {
 		t.Fatal(err)
 	}
@@ -200,7 +194,7 @@ func TestBoardSmoke(t *testing.T) {
 	agentsPath := filepath.Join(root, "agents.conf")
 	created, err := b.run(ctx, "tasks", "create", b.channel,
 		"Synthetic smoke task: reply in this Board thread with exactly 'smoke ok', make no file changes, then complete the task with the result. Do not use any other channel.",
-		"--label", "role=worker", "--label", "repo="+repo, "--as", "rex-board-smoke")
+		"--for", "rex/smoke", "--label", "repo="+repo, "--as", "rex-board-smoke")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,7 +220,7 @@ func TestBoardSmoke(t *testing.T) {
 	config := map[string]any{
 		"url": b.url, "scope": b.scope, "max_active_agents": 1, "default_agent": agentName, "default_repo": repo,
 		"lease_seconds": 300, "renew_seconds": 100,
-		"channels": []map[string]string{{"channel": b.channel, "role": "worker", "repo": repo}, {"channel": leadChannel, "role": "lead"}},
+		"channels": []map[string]string{{"channel": b.channel, "repo": repo}},
 	}
 	data, _ := json.MarshalIndent(config, "", "  ")
 	if err := os.WriteFile(configPath, data, 0o644); err != nil {
@@ -317,7 +311,7 @@ func TestBoardSmoke(t *testing.T) {
 
 	// Ordinary intake conversation: real Lead answer, no task promotion or
 	// coding worktree. The durable Lead/control tab stays for follow-up.
-	posted, err := b.run(ctx, "post", leadChannel,
+	posted, err := b.run(ctx, "post", b.channel,
 		"Synthetic ordinary question: reply in this thread with exactly 'intake ok'. Do not make this a task and create no coding work.",
 		"--as", "rex-board-smoke")
 	if err != nil {
@@ -367,7 +361,7 @@ func TestBoardSmoke(t *testing.T) {
 			fail("unexpected ordinary binding: %+v", current)
 		}
 		out, err := exec.CommandContext(ctx, "rex", "window", "ls", "-s", current.SessionID, "--json").Output()
-		if err != nil || !strings.Contains(string(out), "● "+current.Name) || !strings.Contains(string(out), "control / "+leadChannel) {
+		if err != nil || !strings.Contains(string(out), "● "+current.Name) || !strings.Contains(string(out), "control / "+b.channel) {
 			fail("missing Lead tab: %v %s", err, out)
 		}
 		if lead.Thread != "" && (lead.WindowID != current.WindowID || lead.SessionID != current.SessionID || lead.Path != current.Path) {

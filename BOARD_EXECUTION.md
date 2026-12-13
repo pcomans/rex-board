@@ -4,8 +4,8 @@ Board owns task state. Rex reports tabs and processes. A local binding records w
 
 ## Invariants
 
-1. A root ID belongs to one Board connection and one exact configured channel. Directory scans and direct lookups use the same filename derived from Board identity and root ID. An unreadable binding fails the event and leaves its cursor unchanged. Routing labels select new work. A role edit cannot transfer a running conversation or suppress cancellation.
-2. Read the current root before starting or waking a Lead. An ordinary conversation can become a task between two reads. A ready integration requires a claim even when the watcher has never seen the parent.
+1. A root ID belongs to one Board connection and one exact configured channel. Directory scans and direct lookups use the same filename derived from Board identity and root ID. An unreadable binding fails the event and leaves its cursor unchanged. New ordinary roots open Leads from the subscription cursor. Only native assignments to local `rex/` profiles select workers. An assignment cannot transfer a running conversation or suppress cancellation.
+2. Read the current root before starting or waking a Lead. An ordinary conversation can become a task between two reads. A ready integration requires a claim even on restart.
 3. Workers require a live claim for every launch and delivery. Match the full actor, epoch and unexpired lease. A claim seen only in a Board listing confers no local authority.
 4. A claimed agent occupies one slot even while idle. A discussion occupies one while running or awaiting a resume prompt. A rejected tab retains capacity until closure is confirmed. Unknown occupancy pauses new dispatch.
 5. A closed tab does not settle a task. Retain the checkout, branch and conversation. Unverified checkouts stay untouched. A locally deleted checkout stays deleted.
@@ -16,9 +16,9 @@ Board owns task state. Rex reports tabs and processes. A local binding records w
 | Input | Decision and effect |
 | --- | --- |
 | Startup, Rex reconnect or settings reload | Only the locked watcher recovers launches and reconciles reservations. A one-shot refresh reads activity for labels. Keep uncertain capacity. Recover pending prompts and persisted rollback attempts. Start lease supervision for recorded claims. |
-| Initial thread listing, task snapshot, tail event or cursor replay | Route by exact channel and root. Recheck local claims against Board before applying queued snapshots. A stale discussion cannot authorize work. |
+| Task snapshot, tail event or cursor replay | Route by exact channel and root. Recheck local claims against Board before applying queued snapshots. A stale discussion cannot authorize work. |
 | Original Lead post, queued Lead, capacity change or retry | Read the root through `dispatchLead`. Admit a discussion, claim an integration, use the current claim or wait. Replaying an open root alone cannot start another turn. |
-| Reply, decision or failed child | Record the child state and claim epoch together with the pending notice. Preserve this history after delivery. Track decision replies separately by message ID. Wake only the responsible conversation when eligible. A busy agent reads pending replies on its next turn. |
+| Reply, blocked or failed child | Record the child state and claim epoch together with the pending notice. Preserve this history after delivery. Track blocker replies separately by message ID. Wake only the responsible conversation when eligible. A busy agent reads pending replies on its next turn. |
 | Worker ready or claim retry | Validate checkout and review prerequisites. Use the shared claim operation. Check ownership again after checkout and before opening Rex. |
 | Managed pane idle or failed resume | Recheck current ownership. Deliver a pending prompt to the verified agent or start fresh in a verified checkout after the old process exited. A read failure retries the exact pane and thread. |
 | Agent exit, renewed lease, expiry or reassignment | Agent exit stops renewal. Compare actor, epoch and deadline under the record lock. Close only the affected tab on loss. A prior timer cannot close a replacement. |
@@ -30,7 +30,7 @@ Board owns task state. Rex reports tabs and processes. A local binding records w
 
 | Current root | Lead | Worker |
 | --- | --- | --- |
-| Ordinary | Discuss on intake or notice | Ignore |
+| Ordinary | Discuss on new post or bound reply | Ignore |
 | Ready, no dependencies and never claimed | Plan | Claim exact ID |
 | Ready after dependencies or a previous claim | Claim for integration | Claim exact ID |
 | Waiting, blocked or failed | Coordinate when needed | Stop and retain checkout |

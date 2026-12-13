@@ -12,7 +12,7 @@ import (
 func TestSetupIsExplicitAndDoesNotTouchBoard(t *testing.T) {
 	a := testApp(t, &standIn{})
 	repo := gitRepo(t)
-	answers := strings.Join([]string{"https://example.invalid/api/board", "team", "work", repo, "intake", "decisions", "2", ""}, "\n")
+	answers := strings.Join([]string{"https://example.invalid/api/board", "team", "work", repo, "2", ""}, "\n")
 	a.in = bufio.NewReader(strings.NewReader(answers))
 	if st := a.Setup(nil); st.Failed() {
 		t.Fatal(st.Msg)
@@ -22,7 +22,7 @@ func TestSetupIsExplicitAndDoesNotTouchBoard(t *testing.T) {
 	if !ok || err != nil {
 		t.Fatal(ok, err)
 	}
-	if cfg.URL != "https://example.invalid/api/board" || cfg.Scope != "team" || len(cfg.Routes) != 3 {
+	if cfg.URL != "https://example.invalid/api/board" || cfg.Scope != "team" || len(cfg.Routes) != 1 {
 		t.Fatalf("config = %+v", cfg)
 	}
 	// Existing settings aren't silently replaced.
@@ -49,7 +49,7 @@ func TestReloadStopsRemovedBoardAndReplacesRoutes(t *testing.T) {
 			if err := os.Remove(path); err != nil {
 				t.Fatal(err)
 			}
-		} else if err := os.WriteFile(path, []byte(`{"url":"https://example.invalid/boards/b","channels":[{"channel":"`+channel+`","role":"lead"}]}`), 0600); err != nil {
+		} else if err := os.WriteFile(path, []byte(`{"url":"https://example.invalid/boards/b","channels":[{"channel":"`+channel+`"}]}`), 0600); err != nil {
 			t.Fatal(err)
 		}
 		previous := a.board

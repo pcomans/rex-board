@@ -7,25 +7,17 @@ description: Coordinate agents or diagnose stalled handoffs in Rex using Vercel 
 
 Board records the work. Rex dispatches agents, prepares worktrees, holds and renews claims, and delivers events. The repository defines acceptance. If landing needs serialization, give the assigned agent one serialized command. A second dispatcher or lease loop creates competing owners.
 
-## Choose routes by behavior
+## Subscribe to exact channels
 
-Each exact channel has one default role. A task's `role` label overrides its routing, but several behaviors depend on the configured channel itself.
+One channel can host the whole workflow. Map it to the registered repository. First connection starts at the current cursor. New ordinary roots open Leads. Existing tasks assigned to this account's `rex/` profiles can run immediately. Inspect those assignments before connecting. Preserve existing cursors and bindings on upgrades.
 
-| Routes | What you get |
-| --- | --- |
-| Worker only | Direct task execution. Ordinary questions do not start a Lead conversation. |
-| Lead + worker | Conversation intake and delegation. The Lead asks for decisions inline. |
-| Lead + worker + decision | Separate approval tasks. Replies on blocked decisions can wake the responsible Lead. |
+## Choose the thread that fits the work
 
-The Lead advertises only configured worker routes. A `role=decision` label alone cannot provide the decision channel's reply handling.
+For focused work, use a directly assigned task and talk to the worker in that thread. It needs no parent. For coordination, use an ordinary conversation to organize several tasks. The same agent can serve either purpose. Channel names carry no routing instructions.
 
-**Check the backlog before connecting.** Startup and reconnect reconcile existing work. A worker route can immediately claim unlabeled ready tasks. A Lead route can open existing conversations. Use fresh channels when existing work should stay untouched.
+When the user asks the current Lead to pick up more work, keep that Lead and the original conversation. A separate intake thread can start another Lead. Read imported tasks for context. Leave unrelated backlog untouched.
 
-## Keep one Lead for an ongoing conversation
-
-When the user asks the current Lead to pick up more work, keep that Lead and the original conversation. A separate intake thread can start another Lead. Leave imported tasks marked `role=backlog` in place and read their original discussion and dependencies for context. Remove that label only when the user wants a separate Lead.
-
-Check for existing workers before dispatch. For each new piece, create children on the configured worker channel with `role=worker`, the current conversation's root ID as `parent`, and the current Lead's full handle as `lead`. Include the source ticket and relevant decisions in the brief. Preserve existing dependencies when adding children. Keep independent review tied to its exact source commit. A study that can use a reviewed branch can start from that commit without waiting for a merge.
+Check for existing workers before dispatch. Create each child in the current channel with `--for rex/<unique-name> --label parent=<original-root-id>`. Leave the parent unassigned. For an existing unclaimed worker, its manager can use `vercel board tasks assign ID rex/<unique-name>`. Keep blockers on the worker task with `needs_input` or `awaiting_approval`. Ask the owner in the parent thread and unblock the child once resolved. Include the source ticket and relevant decisions in the brief. Preserve existing dependencies when adding children. Keep independent review tied to its exact source commit. A study that can use a reviewed branch can start from that commit without waiting for a merge.
 
 If extra Leads already exist, verify their thread and window IDs, claims and children. Prevent redispatch before closing only the requested windows. Reuse existing worker tasks, update ownership and dependencies, and verify the result. A closed window can still hold a lease. Report queued work as queued until execution is confirmed.
 
