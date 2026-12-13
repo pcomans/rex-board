@@ -54,7 +54,13 @@ cd rex-board
 ./install.sh
 ```
 
-The install never creates a Board connection or contacts one. Use Rex's **Board: Connect** action, or run:
+The last step uses `npx` and network access to install [Vercel’s Board skill](https://skills.sh/vercel/board/board) for all agents supported by skills.sh. If the shared skill exists or skills.sh finds an existing per-agent Board skill, the installer leaves it and its links unchanged. Some agents may then lack the skill. To add missing links or retry a failed installation, back up any custom Board skills first. The following command can replace them.
+
+```sh
+npx --yes skills add vercel/board --skill board --global --agent '*' --yes
+```
+
+The skill is shared across projects and stays installed when you remove Rex integration. Installing it does not connect to a Board. To connect, use Rex's **Board: Connect** action or run
 
 ```sh
 rex-board setup

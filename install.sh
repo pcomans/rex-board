@@ -1,7 +1,7 @@
 #!/bin/zsh
 # Install rex-board: link the built CLI and Rex module, write install.lua,
-# require it from init.lua, and reload Rex. This never creates board.json or
-# contacts a Board; run the Board: Connect action explicitly afterwards.
+# require it from init.lua, reload Rex, and install Vercel's Board skill
+# globally for all supported agents via skills.sh. No board.json is created.
 #
 #   ./install.sh [--no-reload]
 #
@@ -78,6 +78,26 @@ state=${REX_BOARD_HOME:-$HOME/rex-workspaces}/.rex-board
 for p in watch subagents; do stop_job "$state/$p.pid" "rex-board $p"; done
 if (( reload )); then
   rex config reload >/dev/null && say "Reloaded Rex's config."
+fi
+
+# skills add --yes can replace a standalone agent's skill directory.
+# Ask skills.sh about its agent paths before creating shared links.
+if [[ -f $HOME/.agents/skills/board/SKILL.md ]]; then
+  say "Keeping the existing shared Board skill. Agent links unchanged."
+else
+  say "Checking for an existing Board skill via skills.sh…"
+  existing=$(npx --yes skills list --global --json | node -e '
+    const skills = JSON.parse(require("fs").readFileSync(0, "utf8"))
+    const board = skills.find(s => s.path && (s.name === "board" || s.path.endsWith("/board")))
+    if (board) console.log(board.path)
+  ') || fail "Rex integration installed. Could not check existing skills. Check npx and network access, then rerun install.sh."
+  if [[ -n $existing ]]; then
+    say "Keeping the existing Board skill at $existing. Skipping all-agent linking to preserve local changes."
+  else
+    say "Installing Vercel's Board skill for all supported agents via skills.sh…"
+    npx --yes skills add vercel/board --skill board --global --agent '*' --yes ||
+      fail "Rex integration installed. Board skill installation failed. See README for the retry command."
+  fi
 fi
 
 say "Done. Use the Rex action 'Board: Connect'. No Board is contacted before setup."
